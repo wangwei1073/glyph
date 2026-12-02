@@ -87,21 +87,48 @@ gg_contract_result <- function(title, files, code = "", spec = NULL,
 }
 
 #' 从绘图规格里抽一张"图形要素"小表（可选）
-#' spec 结构宽松，抽不到就返回 NULL（契约允许没有表）
+#'
+#' ⚠ 真实 spec 的结构（用真实绘图管线验证后才确认）：
+#'   数据集在 spec$data$source，x/y 等映射在 **spec$layers[[i]]$aes** 里，
+#'   且 aes 的值是 {map: "wt"} / {value: 5} / {expr: "..."} 这种**对象**，
+#'   不是裸字符串。
+#' 早先按 spec$x / spec$y 读，要素表永远只有"图形类型"一行，X/Y 轴全落空。
 .gg_spec_table <- function(spec) {
   if (is.null(spec) || !is.list(spec)) return(NULL)
 
+  layers <- spec$layers %||% list()
   rows <- list()
   push <- function(k, v) {
     v <- as.character(v %||% "")[1]
-    if (nzchar(v)) rows[[length(rows) + 1]] <<- list(k, v)
+    if (!is.na(v) && nzchar(v)) rows[[length(rows) + 1]] <<- list(k, v)
   }
 
-  push("图形类型", spec$geom %||% (if (length(spec$layers)) "多图层" else NULL))
-  push("X 轴", spec$x %||% spec$xvar)
-  push("Y 轴", spec$y %||% spec$yvar)
-  push("分组", spec$color %||% spec$fill %||% spec$group)
-  push("数据集", spec$dataset %||% spec$data)
+  # 两种 spec 形状都要支持：
+  #   · 真实形状：{ data: {...}, layers: [ { geom, aes: { x: {map} } } ] }
+  #   · 扁平形状：{ geom, x, y, color, dataset }（早期 pin / 手工构造）
+  if (length(layers)) {
+    geoms <- unique(unlist(lapply(layers, function(l) as.character(l[["geom"]] %||% ""))))
+    geoms <- geoms[nzchar(geoms)]
+    if (length(geoms)) push("图形类型", paste(geoms, collapse = "、"))
+
+    aes <- layers[[1]][["aes"]] %||% list()
+    push("X 轴", .gg_aes_of(aes, "x"))
+    push("Y 轴", .gg_aes_of(aes, "y"))
+    push("分组", .gg_aes_of(aes, c("color", "colour", "fill", "group")))
+  } else {
+    push("图形类型", spec[["geom"]])
+    push("X 轴", spec[["x"]] %||% spec[["xvar"]])
+    push("Y 轴", spec[["y"]] %||% spec[["yvar"]])
+    push("分组", spec[["color"]] %||% spec[["fill"]] %||% spec[["group"]])
+  }
+
+  # 数据集
+  # ⚠ 用 [[ ]] 精确取值：R 的 $ 对 list 会做**部分匹配**，
+  # spec$data 会命中同级的 spec$dataset（字符串），再 $source 直接报
+  # "$ operator is invalid for atomic vectors"。
+  data_spec <- spec[["data"]]
+  src <- if (is.list(data_spec)) (data_spec[["source"]] %||% list()) else list()
+  push("数据集", (src[["name"]] %||% src[["type"]] %||% spec[["dataset"]]))
 
   if (!length(rows)) return(NULL)
   list(
@@ -109,6 +136,22 @@ gg_contract_result <- function(title, files, code = "", spec = NULL,
     columns = c("项目", "设置"),
     rows = lapply(rows, function(r) unname(unlist(r, use.names = FALSE)))
   )
+}
+
+#' 取 aes 里某个通道的**变量名**（兼容 {map}/{expr}/{value} 与裸字符串）
+.gg_aes_of <- function(aes, keys) {
+  for (k in keys) {
+    v <- aes[[k]]
+    if (is.null(v)) next
+    if (is.list(v)) {
+      val <- v$map %||% v$expr %||% v$value
+      if (!is.null(val) && nzchar(as.character(val)[1])) return(as.character(val)[1])
+    } else {
+      s <- as.character(v)[1]
+      if (!is.na(s) && nzchar(s)) return(s)
+    }
+  }
+  NULL
 }
 
 # ---- 轻量校验（与 medstat / meta-master / clinmodel 同一套规则）--------------
