@@ -8,9 +8,6 @@ import { copyText, num, pval, stars } from '../statsShared'
 
 const props = defineProps({
   active: { type: Boolean, default: false },
-  numericCols: { type: Array, default: () => [] },
-  groupCols: { type: Array, default: () => [] },
-  catCols: { type: Array, default: () => [] },
   source: { type: Object, default: null },
   prep: { type: Object, default: () => ({}) },
   hasSource: { type: Boolean, default: false },

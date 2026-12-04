@@ -24,19 +24,13 @@
   --gg-text-3: #6b7785;
   --gg-text-4: #a9b0bb;
 
-  /* 字号：11 辅助 / 12 表单 / 13 正文 / 14 空态标题 / 20 大标题 */
+  /* 字号：11 辅助 / 12 表单 / 13 正文 */
   --gg-fs-xs: 11px;
   --gg-fs-sm: 12px;
   --gg-fs-md: 13px;
-  --gg-fs-lg: 14px;
-  --gg-fs-xl: 20px;
 
   /* 间距：4 的倍数 */
-  --gg-sp-1: 4px;
-  --gg-sp-2: 8px;
-  --gg-sp-3: 12px;
   --gg-sp-4: 16px;
-  --gg-sp-5: 24px;
 
   /* 圆角：控件 6 / 卡片 8 / 浮层 12 / 胶囊 */
   --gg-r-ctl: 6px;
@@ -50,10 +44,8 @@
   --gg-shadow-2: 0 8px 24px rgba(16, 24, 40, .12);
 
   /* 布局与控件 */
-  --gg-header-h: 52px;
   --gg-strip-h: 42px;   /* 左侧栏标题与画布工具栏的统一高度 */
   --gg-foot-h: 34px;    /* 底部工具条统一高度：左栏工具区与画布底栏等高单行 */
-  --gg-ctl-h: 28px;
 
   /* ---- Element Plus 主题变量（一次覆盖，组件不再各自染蓝） ---- */
   --el-color-primary: var(--gg-brand);
@@ -150,23 +142,13 @@ body {
   color: var(--gg-text-4); cursor: pointer; display: flex; align-items: center; justify-content: center;
 }
 .gg-mini-toggle:hover { color: var(--gg-brand); background: var(--gg-panel-2); }
-.gg-mini-spacer { flex: 1; }.gg-side-strip {
+.gg-mini-spacer { flex: 1; }
+.gg-side-strip {
   width: 24px; flex-shrink: 0; border: 0; border-inline-end: 1px solid var(--gg-border);
   padding: 12px 0 0; cursor: pointer; background: var(--gg-panel); color: var(--gg-text-4);
   display: flex; justify-content: center; align-items: flex-start;
 }
 .gg-side-strip:hover { color: var(--gg-brand); background: var(--gg-panel-2); }
-
-/* 左栏收起时的浮动工具区（保存状态 / 项目 / 暗色仍要可达）
- * 停靠在左侧竖条下方，不遮挡底部统计抽屉 */
-.gg-float-tools {
-  position: absolute; left: 30px; top: calc(var(--gg-strip-h) + 10px); z-index: 30;
-  box-shadow: var(--gg-shadow-2);
-  background: var(--gg-panel); border-radius: var(--gg-r-md);
-}
-
-.gg-panel-title .collapse-btn { padding: 0 4px; height: 22px; color: var(--gg-text-4); }
-.gg-panel-title .collapse-btn:hover { color: var(--gg-brand); }
 
 /* 退出服务后的终止页（服务已停止，界面只剩这一屏） */
 .gg-quit-screen {
@@ -189,13 +171,6 @@ body {
 }
 .gg-boot-logo { font-size: 20px; font-weight: 700; letter-spacing: .3px; color: var(--gg-text-1); }
 .gg-boot-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--gg-text-3); }
-.gg-panel-title {
-  height: var(--gg-strip-h); padding: 0 12px;
-  font-size: var(--gg-fs-lg); font-weight: 600; color: var(--gg-text-1);
-  border-bottom: 1px solid var(--gg-border);
-  display: flex; align-items: center; gap: 6px; flex-shrink: 0;
-  letter-spacing: .2px;
-}
 .gg-scroll {
   overflow: auto; flex: 1;
   scrollbar-width: thin;
@@ -327,12 +302,7 @@ html.dark .gg-canvas-wrap { background: var(--gg-canvas); }
 .gg-empty-hint { color: var(--gg-text-3); text-align: center; user-select: none; }
 .gg-empty-hint .big { font-size: 42px; margin-bottom: 10px; opacity: .35; }
 
-/* 代码块 */
-.code-block {
-  margin: 0; padding: 12px 14px; white-space: pre; font-size: var(--gg-fs-sm); line-height: 1.6;
-  font-family: Consolas, "JetBrains Mono", monospace;
-  tab-size: 2;
-}
+/* 代码块标题条 */
 .code-head {
   display: flex; align-items: center; gap: 8px; padding: 8px 12px;
   border-bottom: 1px solid var(--gg-border); position: sticky; top: 0;
@@ -347,9 +317,6 @@ html.dark .gg-canvas-wrap { background: var(--gg-canvas); }
   padding: 12px 12px 4px; letter-spacing: .2px;
 }
 
-.gg-tabs > .el-tabs__header { margin-bottom: 0; padding: 0 8px; }
-.gg-tabs .el-tabs__nav-wrap::after { height: 1px; }
-.gg-tabs .el-tabs__content { display: none; }
 .gg-tab-scroll { padding-bottom: 30px; }
 
 .el-message-box { max-width: 520px; }
@@ -372,7 +339,14 @@ html.dark .gg-canvas-wrap { background: var(--gg-canvas); }
   line-height: 1.5;
 }
 .gg-hint-md { font-size: var(--gg-fs-sm); color: var(--gg-text-3); line-height: 1.5; }
-.gg-section-gap { margin-top: var(--gg-sp-4); }
+
+/* 列类型徽标（导入弹窗 / 远程数据库面板共用；类名由 columnTypes.js 的 typeClass() 生成） */
+.gg-tp { font-size: 10px; border-radius: 3px; padding: 0 3px; line-height: 14px; }
+.gg-tp.num { background: #e8f1fa; color: #2170b5; }
+.gg-tp.chr { background: #fdf3e3; color: #c07f18; }
+.gg-tp.fct { background: #eaf5e6; color: #3e8929; }
+.gg-tp.lgl { background: #f3eaf8; color: #8d3fb0; }
+.gg-tp.date { background: #fdeee3; color: #c55a11; }
 
 /* ---- 响应式：详情见 UI_REVIEW.md 第七节 ----
  * 画布顶栏 / 底栏的自适应规则已移入各自组件的 scoped 样式，

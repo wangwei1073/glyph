@@ -10,10 +10,9 @@ const props = defineProps({
   modelValue: { type: String, default: '' },
   readonly: { type: Boolean, default: false },
   // 高度策略：'fill' 撑满父容器（高级页），'auto' 按内容高度（代码页签）
-  height: { type: String, default: 'fill' },
-  placeholder: { type: String, default: '' }
+  height: { type: String, default: 'fill' }
 })
-const emit = defineEmits(['update:modelValue', 'ready', 'run', 'save'])
+const emit = defineEmits(['update:modelValue', 'ready', 'run'])
 
 const host = ref(null)
 let view = null
@@ -91,8 +90,7 @@ async function build() {
     extensions.push(keymap.of([
       ...defaultKeymap, ...historyKeymap, indentWithTab,
       { key: 'Mod-/', run: (v) => { mods.toggleComment(v); return true } },
-      { key: 'Mod-Enter', run: () => { emit('run'); return true } },
-      { key: 'Mod-s', run: () => { emit('save'); return true } }
+      { key: 'Mod-Enter', run: () => { emit('run'); return true } }
     ]))
   }
 
@@ -124,14 +122,6 @@ watch(() => props.modelValue, (val) => {
   if (!view) { pendingValue = val; return }
   if (val === view.state.doc.toString()) return
   view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: val || '' } })
-})
-
-defineExpose({
-  getView: () => view,
-  focus: () => view?.focus(),
-  scrollToTop: () => view?.dispatch({ selection: { anchor: 0 }, scrollIntoView: true }),
-  // 全选全文，便于「复制」按钮在无法访问剪贴板时降级
-  selectAll: () => { if (view) view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } }) }
 })
 
 onMounted(() => { init().catch(() => {}) })

@@ -6,7 +6,6 @@ import { ElMessage } from 'element-plus'
 import { usePinStore } from '../stores/pins'
 import { useSpecStore } from '../stores/spec'
 import { useMetaStore } from '../stores/meta'
-import { checkPackages } from '../api'
 
 const pins = usePinStore()
 const spec = useSpecStore()
@@ -351,13 +350,6 @@ onMounted(() => { pins.load() })
 .sty-block .p-row > label { width: 76px; }
 .sty-block .el-input-number { width: 82px !important; }
 
-.pin-row {
-  display: flex; align-items: center; gap: 7px; padding: 4px 12px; font-size: 13px;
-}
-.pin-badge { font-size: 11px; background: rgba(47, 111, 191,.12); color: var(--gg-accent);
-  border-radius: 4px; padding: 1px 5px; }
-.pin-name { font-weight: 600; }
-.pin-meta { color: var(--el-text-color-secondary); font-size: 11px; margin-right: auto; }
 .slot-row {
   display: flex; align-items: center; gap: 5px; padding: 4px 12px;
 }
@@ -367,54 +359,6 @@ onMounted(() => { pins.load() })
   display: flex; align-items: center; justify-content: center;
 }
 .op { font-size: 13px; color: var(--el-text-color-secondary); }
-.pin-tools { display: flex; gap: 6px; padding: 0 12px 8px; }
-/* 图库卡片：紧凑两层（缩略图 + 名称/元信息），删除按钮内联在名称行 */
-/* 自适应列数：卡片保持约 150px 的稳定尺寸，右栏变宽时自动增加列数，
-   而不是把两张卡片撑大（否则缩略图会被拉伸、信息密度反而下降） */
-.pin-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
-  gap: 6px; padding: 0 12px 8px;
-}
-.pin-card {
-  border: 1px solid var(--gg-border); border-radius: 6px; overflow: hidden;
-  background: #fff; min-width: 0;
-}
-.pin-card.code { border-color: #f0d9b5; }
-.pin-card.clickable { cursor: pointer; }
-.pin-card.clickable:hover { border-color: var(--gg-brand); box-shadow: 0 1px 4px rgba(47,111,191,.12); }
-/* 缩略图用 4:3 比例而不是固定高度：卡片变宽时图跟着变高，
-   避免出现「宽而扁」的挤压缩略图（列数固定后卡片宽度基本稳定，此处只兜底） */
-.pc-thumb {
-  position: relative; aspect-ratio: 4 / 3; max-height: 108px;
-  background: #f6f8fb;
-  display: flex; align-items: center; justify-content: center;
-  border-bottom: 1px solid var(--gg-border);
-}
-/* contain：科研图以完整可见为准，不裁掉坐标轴与图例 */
-.pc-thumb img { width: 100%; height: 100%; object-fit: contain; display: block; }
-/* 徽标改为小色块，比 el-tag 省空间 */
-.pc-badge {
-  position: absolute; top: 3px; left: 3px;
-  font-size: 10px; line-height: 14px; padding: 0 4px; border-radius: 3px;
-  background: #fff5e6; color: #a4700f; border: 1px solid #f0d9b5;
-}
-/* 名称行：名称 + 删除按钮，单行不换行 */
-.pc-line { display: flex; align-items: center; gap: 2px; padding: 3px 4px 0 6px; }
-.pc-name {
-  flex: 1; min-width: 0; font-size: 12px; font-weight: 600; color: var(--gg-text-1);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.pc-del {
-  flex-shrink: 0; width: 18px; height: 18px; padding: 0; border: 0; background: none;
-  color: var(--gg-text-4); cursor: pointer; border-radius: 3px;
-  display: inline-flex; align-items: center; justify-content: center; font-size: 12px;
-}
-.pc-del:hover { color: #c0392b; background: rgba(192,57,43,.08); }
-.pc-meta {
-  font-size: 10.5px; color: var(--gg-text-4); padding: 0 6px 4px;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
 /* 选择器弹窗：弹窗已放大，卡片最小宽度同步提高，避免出现过小的碎图 */
 .pick-grid {
   display: grid;

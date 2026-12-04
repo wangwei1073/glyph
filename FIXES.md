@@ -1,4 +1,4 @@
-# 修复记录（对应 [REVIEW.md](REVIEW.md)）
+﻿# 修复记录（对应 [REVIEW.md](REVIEW.md)）
 
 按批次修复，每批改完都跑回归。所有结论均可用脚本复现：
 
@@ -262,3 +262,45 @@ Rscript tests/review_findings.R     # 走查证据脚本，逐条对照修复状
 3. **预览图仍走「渲染 + 二次取图」**：极端时序下（渲染中立刻再渲染）可能取到上一张图。
 4. **`Rplots.pdf` / `rt2.json`**：仓库里的历史产物，已在 `.gitignore` 中忽略，但文件仍在，可自行删除。
 5. **`exprInsert` 的全局焦点元素**未在弹窗关闭时清理（影响很小）。
+
+## 批次 27 — 全项目冗余代码复审（2026-12-03）
+
+复审方式：	ools/find_dead_r.R（R→AST 全仓库引用扫描）+ 自写前端 AST 近似扫描（未用导入/导出、store 成员、CSS 类使用）+ 人工逐条确认，改完跑全量回归与无头浏览器冒烟。
+
+### R 后端
+
+| 项 | 改动 |
+|---|---|
+| 死函数 | 删除 `.ggspec_is_discrete_x()`（sig.R，body 读取一个从未设置的 `attr(spec,"state")`，属废弃设计） |
+| 死路由 | 删除无人调用的 `GET /api/extensions`、`GET /api/db/connections`、`GET /api/workspace`；删除前端删掉调用方后成为死接口的 `POST /api/packages/check` |
+| 只写字段 | `STATE`、`state`（bind_workspace 里赋值但全仓库无读取） |
+| 重复块合并 | `pkg_ver()` 在 bundle.R 里两处定义 → 一个 `.pkg_ver(p, absent)`；`DataStore` 与 `.info_wrap` 重复构记录 → 复用；`/api/table1/build` 与 `/export` 的 9 行构表参数 → `.table1_from_body()`；代码图缩略图三处（save-code / open / thumb）→ `.pin_render_thumb()` + `.pin_load_data()` |
+| 冗余写法 | `.request_guard(req, state=NULL)` 去掉永不生效的默认值；`max(vals) %||% 0L` 去掉死分支；`/api/code/push` 的裸 `cat(file=stderr())` 改 `glog()` |
+| 陈述性注释 | 删除 dataio.R 里「旧实现已删除」这类墓碑注释 |
+
+### 前端
+
+| 项 | 改动 |
+|---|---|
+| 未用导入 | AnnotatePanel 的 `ref`；ImportDialog 的 `getImportDrivers` / `installExtension` / `getInstallStatus`；PinPanel 的 `checkPackages` |
+| 未用导出 | api.js 删 `getImportDrivers()` / `checkPackages()`，`T_NORMAL/T_HEAVY/T_UPLOAD` 收回为模块内常量；spec.js 的 `loadUserDefault` / `defaultSpec` 不再 export |
+| 死组件接口 | CodeEditor：`placeholder` prop、`save` emit（无监听）、`defineExpose`（无调用方）；AdvancedPanel：`codeEditorRef`、`setEditorText()`；ActionBar：`compact` prop 与对应 CSS 分支；StatsRegTab：`numericCols/groupCols/catCols` 三个从未传入的 props |
+| 死状态/函数 | data.js `previewLoading`（只写）、DataPanel `originLabel()` 与本地 `columnOptions`、ThemePanel `propSchemaFor()`、DataPreviewDialog `currSrcName` |
+| 真 bug（伪装成重复） | DataPanel 加工摘要手抄了一份 prep，漏掉 `text`（文本清洗步骤不显示影响）→ 改用 `buildPrep()`；ImportDialog / RemoteDbPane 的 `TYPE_CLASS` 用缩写作键，而 `/api/columns`、远程库预览返回长名（numeric/…），徽标配色恒为 chr → 统一到 `src/columnTypes.js`（两套词表都认） |
+| 重复实现 | `downloadBlob()` 替代两处手写 a[download]；`statsShared.stars()` 替代 StatsMarkTab 的 `starOf()`；`data.srcSpec` 替代三处手写数据源对象；类型徽标 `.tp` 样式从两个组件提到 styles.css（`.gg-tp`） |
+| 死 CSS | 删除 ~160 行：DataPanel 旧列详情/预览/库列表样式、PinPanel 从 GalleryPanel 复制的整组卡片样式（GalleryPanel 仍在用）、AdvancedPanel 旧扩展列表样式、DataPreviewDialog 三组、全局 `.gg-float-tools` / `.gg-panel-title` / `.gg-tabs` / `.code-block` / `.gg-section-gap` 及随之失效的 7 个 CSS 变量 |
+
+### 脚本与仓库卫生
+
+- 删除 28 个一次性脚本：`frontend/tools/*`（4 个）与 `tools/` 下 20+ 个无断言、永远 exit 0 的 `check_*` / `test_*` / `probe_*`（含互相复制的 CDP 样板）；保留了发布、手册、缩略图、插件宿主验证、诊断脚本与 `shot_cdp.mjs` / `shot_html.mjs` 两个通用截图工具。`tools/README.md` 已同步。
+- 需要旧脚本时从 git 历史取（删除前它们都已入库）。
+
+### 验证
+
+| 检查 | 结果 |
+|---|---|
+| `Rscript run_tests.R` | 26 通过 / 0 失败（与改动前一致） |
+| `npm run build` | 通过 |
+| `Rscript tools/find_dead_r.R` | 零引用函数 0 个 |
+| `node tools/find_dead_js.mjs` | 未用组件 0、未用导出 0 |
+| 无头 Edge 冒烟（1600×1000） | 主界面 / 导入弹窗（含类型徽标）/ 图库 / 高级代码编辑器 / 统计抽屉均正常，console 无错误 |

@@ -6,7 +6,7 @@ import { useDataStore } from './data'
 // 用户自定义默认风格：主题面板「存为我的默认」写入，新建/清空画布时自动套用。
 // 只存本机（localStorage），不随项目文件走——项目文件自带完整 spec。
 const USER_DEFAULT_KEY = 'Glyph-user-default-v1'
-export function loadUserDefault() {
+function loadUserDefault() {
   try {
     const o = JSON.parse(localStorage.getItem(USER_DEFAULT_KEY) || 'null')
     return (o && typeof o === 'object') ? o : null
@@ -19,7 +19,7 @@ export function clearUserDefault() {
   try { localStorage.removeItem(USER_DEFAULT_KEY) } catch { /* 忽略 */ }
 }
 
-export function defaultSpec() {
+function defaultSpec() {
   // 默认出图风格：Prism 期刊风（未装 ggprism 时启动后会回退到 minimal）；
   // 用户存过「我的默认」则覆盖主题（base/args/elements 逐层合并，缺字段回退内置值）
   const ud = loadUserDefault()

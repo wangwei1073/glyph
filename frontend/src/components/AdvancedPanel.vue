@@ -5,7 +5,7 @@ import { ElMessage } from 'element-plus'
 import { useSpecStore } from '../stores/spec'
 import { usePinStore } from '../stores/pins'
 import { buildPrep } from '../stores/data'
-import { rawRender, formatCode, exportFullScript } from '../api'
+import { rawRender, formatCode, exportFullScript, downloadBlob } from '../api'
 import CodeEditor from './CodeEditor.vue'
 
 const spec = useSpecStore()
@@ -15,22 +15,15 @@ const saveLabel = ref('')
 const savingPin = ref(false)
 
 // ---- 代码编辑器（复用共享 CodeEditor 组件）----
-const codeEditorRef = ref(null)
 const rawCode = ref('')
 const rawRunning = ref(false)
 const consoleClass = computed(() => ({ hasErr: !!(spec.last && spec.last.error) }))
 
-// 编辑器实例由子组件创建；这里只持有引用，用于「外部载入代码」时替换全文
+// 编辑器实例由子组件创建；这里只持有引用，用于「只运行选中」「注释选中行」
 function onEditorReady(view) {
   editorView = view
 }
 let editorView = null
-
-// 把文本写进编辑器（外部载入 / 格式化后回填）
-function setEditorText(text) {
-  rawCode.value = text
-  // CodeEditor 内部 watch 会把 modelValue 同步进编辑器，这里无需再 dispatch
-}
 
 async function copyCode() {
   if (!rawCode.value.trim()) return ElMessage.warning('代码为空')
@@ -51,12 +44,7 @@ async function formatNow() {
 }
 
 function downloadCode() {
-  const blob = new Blob([rawCode.value], { type: 'text/plain;charset=utf-8' })
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
-  a.download = 'plot.R'
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000)
+  downloadBlob(new Blob([rawCode.value], { type: 'text/plain;charset=utf-8' }), 'plot.R')
 }
 
 // 一键完整脚本：数据准备 + 绘图代码 + 依赖清单头，脱离 Glyph 可独立复跑
@@ -65,12 +53,8 @@ async function downloadScript() {
   try {
     const res = await exportFullScript(spec.spec, rawCode.value)
     if (!res.ok) throw new Error(res.error || '生成失败')
-    const blob = new Blob([res.script], { type: 'text/plain;charset=utf-8' })
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(blob)
-    a.download = res.filename || 'figure.R'
-    a.click()
-    setTimeout(() => URL.revokeObjectURL(a.href), 2000)
+    downloadBlob(new Blob([res.script], { type: 'text/plain;charset=utf-8' }),
+                 res.filename || 'figure.R')
     ElMessage.success('完整脚本已下载（含数据准备与依赖清单）')
   } catch (e) {
     ElMessage.error('导出失败: ' + e.message)
@@ -219,8 +203,7 @@ function doComment() { toggleCommentLines(editorView) }
     </div>
     <!-- 复用共享 CodeEditor（高亮 / 行号 / 换行 / Ctrl+Enter 运行 / Ctrl+/ 注释） -->
     <div class="cm-editor-box">
-      <CodeEditor ref="codeEditorRef" v-model="rawCode" height="fill"
-        @run="runRaw" @ready="onEditorReady" />
+      <CodeEditor v-model="rawCode" height="fill" @run="runRaw" @ready="onEditorReady" />
     </div>
     <div class="adv-console" :class="consoleClass">
       <div class="adv-console-head">
@@ -276,17 +259,6 @@ function doComment() { toggleCommentLines(editorView) }
 }
 .cm-editor-box :deep(.cm-editor) { height: 100%; }
 .cm-editor-box :deep(.cm-scroller) { overflow: auto; }
-.ext-row { display: flex; align-items: center; gap: 4px; padding: 4px 0; font-size: 13px; }
-.ext-name { margin-left: 4px; }
-.ext-name.off { color: var(--el-text-color-secondary); }
-.ext-where {
-  margin-left: auto; padding-left: 10px; font-size: 11px; text-align: right;
-  color: var(--gg-text-3); white-space: nowrap;
-}
-.ext-install {
-  margin-left: auto; padding: 0 5px; height: 20px; font-size: 11px;
-  color: var(--gg-brand); flex-shrink: 0;
-}
 .adv-console { margin: 8px 12px 4px; border: 1px solid var(--gg-border); border-radius: var(--gg-r-ctl); background: #fbfcfe; padding: 6px 8px; }
 .adv-console.hasErr { border-color: #f3c4c0; background: #fef7f6; }
 .adv-console-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--gg-text-3); font-weight: 600; }
@@ -294,7 +266,6 @@ function doComment() { toggleCommentLines(editorView) }
 .adv-line.err { color: #c0392b; }
 .adv-line.warn { color: #b7791f; }
 .adv-line.muted { color: var(--gg-text-4); font-family: inherit; }
-.adv-meta { margin: 4px 12px 8px; }
 .adv-root { display: flex; flex-direction: column; height: 100%; }
 .adv-root .cm-editor-box { margin-bottom: 4px; }
 .adv-meta-line {

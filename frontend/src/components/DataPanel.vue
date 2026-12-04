@@ -2,11 +2,12 @@
 // 数据面板：数据源管理 / 列交互（快速映射·详情·插入表达式）/ 加工对话框 / 预览
 import { ref, computed, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { useDataStore } from '../stores/data'
+import { useDataStore, buildPrep } from '../stores/data'
 import { useSpecStore } from '../stores/spec'
 import { useUiStore } from '../stores/ui'
 import { useMetaStore } from '../stores/meta'
 import { getPrepSummary } from '../api'
+import { TYPE_ABBR } from '../columnTypes'
 import DataPreviewDialog from './DataPreviewDialog.vue'
 import ColumnActions from './ColumnActions.vue'
 import ActionBar from './ActionBar.vue'
@@ -144,14 +145,6 @@ const srcValue = computed(() => /^(user|dataset):/.test(data.srcKey || '') ? dat
 // 异常值步骤的列下拉因此一直为空）
 const numericColumns = computed(() => data.columns.filter(c => c.type === 'numeric'))
 
-function originLabel(s) {
-  const o = s.origin || {}
-  if (o.kind === 'db') return (o.driver ? o.driver : '数据库') + (o.table ? ` · ${o.table}` : '')
-  if (o.kind === 'sqlite') return 'SQLite' + (o.table ? ` · ${o.table}` : '')
-  if (o.kind === 'file') return '文件'
-  if (o.kind === 'clip') return '剪贴板'
-  return '数据'
-}
 function originIcon(s) {
   const k = s.origin?.kind
   if (k === 'db' || k === 'sqlite') return 'Coin'
@@ -238,8 +231,7 @@ async function loadPrepSummary() {
   const source = c.type === 'dataset'
     ? { type: 'dataset', name: c.name }
     : { type: 'user', id: c.name }
-  const sd = spec.spec.data
-  const prep = { filter: sd.filter || '', mutate: sd.mutate || [], sample: sd.sample, seed: sd.seed, filterDisabled: !!sd.filterDisabled, sampleDisabled: !!sd.sampleDisabled, types: sd.types || [], outliers: sd.outliers || [], fillna: sd.fillna || [], dropnaCols: sd.dropnaCols || [], dropnaHow: sd.dropnaHow || 'any', dropnaDisabled: !!sd.dropnaDisabled, dedupCols: sd.dedupCols || [], dedupEnabled: !!sd.dedupEnabled }
+  const prep = buildPrep(spec.spec.data)
   prepSummaryLoading.value = true
   try {
     const res = await getPrepSummary(source, prep)
@@ -290,10 +282,6 @@ function resetPrep() {
   spec.spec.data.seed = null
   prepChanged()
 }
-const columnOptions = computed(() => data.columns.map(c => ({
-  value: c.name, label: c.name, type: c.type, nUnique: c.nUnique
-})))
-
 // ---- 列交互 ----
 const q = ref('')
 const expandedCol = ref('')   // 展开映射/统计的列名（点击列行切换）
@@ -304,10 +292,6 @@ const shownCols = computed(() => {
   const s = q.value.trim().toLowerCase()
   return s ? data.columns.filter(c => c.name.toLowerCase().includes(s)) : data.columns
 })
-const TYPE_ABBR = {
-  numeric: 'num', character: 'chr', factor: 'fct',
-  logical: 'lgl', date: 'date', datetime: 'dttm'
-}
 function typeAbbr(c) { return TYPE_ABBR[c.type] || String(c.type || '').slice(0, 3) }
 
 // 列插入：共享模块（弹窗列菜单同样可用）
@@ -839,8 +823,6 @@ html.dark .dp-brand-name {
 .ps-title { font-size: 12.5px; font-weight: 600; }
 .ps-line { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; flex-wrap: wrap; }
 .ps-line .el-input, .ps-line .el-select { min-width: 0; }
-.prep-dialog .el-dialog__body { max-height: 64vh; overflow-y: auto; scrollbar-width: none; -ms-overflow-style: none; }
-.prep-dialog .el-dialog__body::-webkit-scrollbar { width: 0; height: 0; display: none; }
 .ps-line:last-child { margin-bottom: 0; }
 .ps-line .el-input { flex-shrink: 0; }
 .chips { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 6px; }
@@ -854,7 +836,6 @@ html.dark .dp-brand-name {
 .dp-sechead:not(.fold):hover { color: var(--gg-text-1); }
 .dp-filter { width: 96px; flex-shrink: 0; }
 .dp-filter :deep(.el-input__wrapper) { padding-left: 6px; }
-.pv-n { font-weight: 400; font-size: 11px; }
 .colrow {
   display: flex; align-items: center; gap: 6px; padding: 2px 8px 2px 6px;
   min-height: 28px; font-size: 13px; cursor: pointer; border-radius: 6px;
@@ -881,36 +862,8 @@ html.dark .dp-brand-name {
 }
 .col-open { padding: 2px; opacity: 0; transition: opacity .12s; }
 .colrow:hover .col-open, .colrow.open .col-open, .col-open:focus-visible { opacity: 1; }
-.coldetail { font-size: 12px; }
-.cd-stat { color: var(--el-text-color-secondary); font-size: 12px; padding: 4px 0; }
-.cd-prev { display: flex; gap: 5px; flex-wrap: wrap; }
-.cd-prev code {
-  background: rgba(128,128,128,.08); border-radius: 4px; padding: 1px 5px;
-  font-size: 11px; max-width: 90px; overflow: hidden; text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.coldot {
-  font-size: 11px; color: #fff; border-radius: 4px; padding: 0 5px;
-  line-height: 14px;
-}
 .col-chip { cursor: pointer; }
 .col-chip:hover { border-color: var(--gg-accent); color: var(--gg-accent); }
-.gg-pvwrap { flex: 1; min-height: 90px; }
-.pv-table { border-collapse: collapse; font-size: 12px; width: 100%; }
-.pv-table th {
-  position: sticky; top: 0; background: var(--gg-panel);
-  text-align: left; padding: 3px 8px; border-bottom: 1px solid var(--gg-border);
-  font-weight: 600; white-space: nowrap;
-}
-.pv-table td {
-  padding: 2.5px 8px; border-bottom: 1px solid var(--gg-border);
-  white-space: nowrap; max-width: 110px; overflow: hidden; text-overflow: ellipsis;
-}
-.pin-row { display: flex; align-items: center; gap: 7px; padding: 4px 6px; }
-.pin-badge {
-  font-size: 11px; background: rgba(47, 111, 191,.12); color: var(--gg-accent);
-  border-radius: 4px; padding: 1px 5px;
-}
 .drop-mask {
   position: absolute; inset: 0; z-index: 20; display: flex; flex-direction: column;
   align-items: center; justify-content: center; gap: 8px;

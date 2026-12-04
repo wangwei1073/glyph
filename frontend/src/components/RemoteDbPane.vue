@@ -2,9 +2,9 @@
 // 远程数据库工作区（v2）：连接 / 表树 / 预览，使用全局会话 store
 import { onMounted } from 'vue'
 import { useRemoteDbStore } from '../stores/remoteDb'
+import { typeClass } from '../columnTypes'
 
 const db = useRemoteDbStore()
-const TYPE_CLASS = { num: 'num', chr: 'chr', fct: 'fct', lgl: 'lgl', date: 'date', dttm: 'date' }
 
 onMounted(() => db.loadDrivers())
 </script>
@@ -121,7 +121,7 @@ onMounted(() => db.loadDrivers())
         <el-table-column v-for="c in db.preview.columns" :key="c.name" :prop="c.name" min-width="110">
           <template #header>
             <span class="cn">{{ c.name }}</span>
-            <span class="tp" :class="TYPE_CLASS[c.type] || 'chr'">{{ c.type }}</span>
+            <span class="gg-tp" :class="typeClass(c.type)">{{ c.type }}</span>
           </template>
         </el-table-column>
       </el-table>
@@ -183,10 +183,4 @@ onMounted(() => db.loadDrivers())
 .sql-edit { display: flex; gap: 8px; align-items: flex-start; }
 .sql-edit .el-button { flex-shrink: 0; }
 .cn { margin-right: 4px; }
-.tp { font-size: 10px; border-radius: 3px; padding: 0 3px; line-height: 14px; }
-.tp.num { background: #e8f1fa; color: #2170b5; }
-.tp.chr { background: #fdf3e3; color: #c07f18; }
-.tp.fct { background: #eaf5e6; color: #3e8929; }
-.tp.lgl { background: #f3eaf8; color: #8d3fb0; }
-.tp.date { background: #fdeee3; color: #c55a11; }
 </style>

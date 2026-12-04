@@ -85,7 +85,6 @@ if (identical(HOST, "0.0.0.0")) {
 
 t0 <- Sys.time()
 STATE <- list(
-  version = "1.0.0",
   meta = NULL,
   data_store = DataStore,
   pin_store = Pins,
@@ -93,7 +92,6 @@ STATE <- list(
   dist_dir = DIST,
   raw_data = NULL,
   plot_dir = file.path(tempdir(), "ggplotgui-plots"),
-  pin_file = ws_layout$pins_file,
   # 工作区信息（供 /api/meta 返回，前端据此显示当前项目目录）
   workspace = list(
     root = ws_layout$root,

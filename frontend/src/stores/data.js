@@ -24,7 +24,6 @@ export const useDataStore = defineStore('data', {
     srcKey: 'none',          // 'dataset:mpg' | 'user:u1' | 'none'
     columns: [],             // [{name,type,nUnique,preview...}]
     preview: { rows: [], nrow: 0, ncol: 0 },
-    previewLoading: false,
     _refreshSeq: 0,          // refresh 请求序号：慢请求晚归时丢弃过期结果
     _previewSeq: 0           // refreshPreview 请求序号：同上
   }),
@@ -72,10 +71,7 @@ export const useDataStore = defineStore('data', {
       try {
         const sd = useSpecStore().spec.data
         const prep = buildPrep(sd)
-        const source = c.type === 'dataset'
-          ? { type: 'dataset', name: c.name }
-          : { type: 'user', id: c.name }
-        const { columns } = await getColumns(source, prep)
+        const { columns } = await getColumns(this.srcSpec, prep)
         if (token !== this._refreshSeq) return
         // 换源继承：先记下旧列名（赋值前），改绑仍存在的映射（大小写不敏感唯一匹配），
         // 再由 pruneMappings 清掉新数据里没有的
@@ -87,10 +83,7 @@ export const useDataStore = defineStore('data', {
       } catch {
         // 加工表达式暂时不合法时回退到原始列，避免列面板突然清空
         try {
-          const src = c.type === 'dataset'
-            ? { type: 'dataset', name: c.name }
-            : { type: 'user', id: c.name }
-          const { columns } = await getColumns(src)
+          const { columns } = await getColumns(this.srcSpec)
           if (token !== this._refreshSeq) return
           const oldCols2 = this.colNames.slice()
           this.columns = columns
@@ -108,25 +101,18 @@ export const useDataStore = defineStore('data', {
       try { useSpecStore().pruneMappings(this.colNames) } catch { /* 循环依赖兜底 */ }
     },
     async refreshPreview() {
-      const c = this.current
-      if (!c || c.type === 'none') return
+      if (!this.current || this.current.type === 'none') return
       const token = ++this._previewSeq
-      this.previewLoading = true
       try {
-        const src = c.type === 'dataset' ? { type: 'dataset', name: c.name }
-          : { type: 'user', id: c.name }
         // 数据加工参数以 spec.data 为准（单一事实来源）
         const sd = useSpecStore().spec.data
         const prep = buildPrep(sd)
-        const res = await previewData(src, prep)
+        const res = await previewData(this.srcSpec, prep)
         if (token !== this._previewSeq) return
         this.preview = res
       } catch (e) {
         if (token !== this._previewSeq) return
         this.preview = { rows: [], nrow: 0, ncol: 0, error: e.message }
-      } finally {
-        // 过期请求不去动 previewLoading —— 它归最新那次请求管
-        if (token === this._previewSeq) this.previewLoading = false
       }
     },
     // sheet：Excel 工作表（1 起始下标）；多 sheet 快速上传时由 DataPanel 弹窗选择后传入

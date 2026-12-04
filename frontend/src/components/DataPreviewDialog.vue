@@ -33,7 +33,6 @@ const undoing = ref(false)
 const scheduleTimer = ref(null)
 const cellErr = ref('')
 const menuVis = ref({})          // 列头菜单开合（隐藏时关掉别的）
-const currSrcName = ref('')
 
 const dotBase = {
   numeric: '#2170b5', character: '#c07f18', factor: '#3e8929',
@@ -389,10 +388,6 @@ function scrollFocus() {
 .th-in { display: flex; align-items: center; gap: 3px; padding: 3px 5px; }
 .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
 .th-name { font-weight: 600; max-width: 104px; overflow: hidden; text-overflow: ellipsis; }
-.th-n {
-  font-size: 11px; color: var(--el-text-color-secondary);
-  background: rgba(128,128,128,.10); border-radius: 8px; padding: 0 4px; line-height: 12px;
-}
 .pvd-sort, .pvd-menu { padding: 0 !important; width: 16px; height: 16px; opacity: .45; transition: opacity .12s; }
 .pvd-table th:hover .pvd-sort, .pvd-table th:hover .pvd-menu { opacity: 1; }
 .pvd-sort.on { color: var(--gg-accent); opacity: 1; }
@@ -403,12 +398,6 @@ function scrollFocus() {
 .pvd-table tbody tr:nth-child(even) td { background: #fafbfd; }
 .pvd-table tbody tr:hover td { background: rgba(47, 111, 191,.08); }
 .pvd-table td.num, .pvd-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
-.pvd-stat { color: var(--el-text-color-secondary); font-size: 11px; padding: 2px 0; }
-.pvd-prev { display: flex; gap: 4px; flex-wrap: wrap; }
-.pvd-prev code {
-  background: rgba(128,128,128,.08); border-radius: 4px; padding: 0 4px;
-  font-size: 11px; max-width: 88px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
 .pvd-editrow { display: flex; gap: 6px; padding-top: 5px; margin-top: 5px; border-top: 1px dashed var(--gg-border); }
 .pvd-foot { display: flex; align-items: center; gap: 8px; padding-top: 8px; flex-wrap: nowrap; font-size: 12px; }
 .pvd-pos { font-size: 11px; color: var(--gg-text-3, #6b7480); }

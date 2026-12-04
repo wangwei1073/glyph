@@ -1,9 +1,9 @@
 // Glyph - 后端 API 封装
 // 超时按路由区分：普通请求 20s；渲染/导出/plotly 这类重活给 300s（后端单线程，
 // 一次重图可能跑几十秒）；上传不设上限（由用户自己等）。
-export const T_NORMAL = 20000
-export const T_HEAVY = 300000
-export const T_UPLOAD = 0
+const T_NORMAL = 20000
+const T_HEAVY = 300000
+const T_UPLOAD = 0
 
 async function api(path, opts = {}, timeoutMs = T_NORMAL) {
   const ac = new AbortController()
@@ -51,7 +51,6 @@ export const getInstallStatus = () => api('/api/extensions/install/status')
 export const getSources = () => api('/api/sources')
 
 // ---- 导入向导（P0）----
-export const getImportDrivers = () => api('/api/import/drivers')
 export const importUpload = (name, ext, dataBase64) =>
   post('/api/import/upload', { name, ext, dataBase64 }, T_HEAVY)
 export const importPreview = (token, opts = {}, limit = 50) =>
@@ -131,7 +130,6 @@ export const renderPlot = (spec, { width = 800, height = 500, dpi = 150 } = {}) 
 
 export const genCode = (spec) => post('/api/code', { spec })
 
-export const checkPackages = (packages) => post('/api/packages/check', { packages })
 // 一键误差条：聚合为均值±CI/SE/SD 长表并注册为用户数据集
 export const statsAgg = (source, prep, vars, groupBy, err = 'ci95') =>
   post('/api/stats/agg', { source, prep, vars, groupBy, err }, T_HEAVY)

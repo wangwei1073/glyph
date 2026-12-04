@@ -3,10 +3,11 @@
 import { ref, computed, watch, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
-  getImportDrivers, importUpload, importPreview, importCommit,
+  importUpload, importPreview, importCommit,
   sqliteTables, sqlitePreview, sqliteCommit,
-  installExtension, getInstallStatus, MAX_UPLOAD_BYTES
+  MAX_UPLOAD_BYTES
 } from '../api'
+import { typeClass } from '../columnTypes'
 import { useRemoteDbStore } from '../stores/remoteDb'
 import RemoteDbPane from './RemoteDbPane.vue'
 
@@ -26,7 +27,6 @@ const TABS = [
   { id: 'clip', label: '剪贴板', icon: 'DocumentCopy' }
 ]
 const activeTab = ref('file')
-const TYPE_CLASS = { num: 'num', chr: 'chr', fct: 'fct', lgl: 'lgl', date: 'date', dttm: 'date' }
 
 // ---------------- 文件 ----------------
 const fileInput = ref(null)
@@ -371,7 +371,7 @@ onMounted(() => { if (activeTab.value === 'remote') db.loadDrivers() })
         <template v-if="filePvTab === 'preview'">
           <el-table v-if="filePreview" :data="filePreview.rows" size="small" height="340" border v-loading="fileLoading">
             <el-table-column v-for="c in filePreview.columns" :key="c.name" :prop="c.name" min-width="120">
-              <template #header><span class="cn">{{ c.name }}</span><span class="tp" :class="TYPE_CLASS[c.type] || 'chr'">{{ c.type }}</span></template>
+              <template #header><span class="cn">{{ c.name }}</span><span class="gg-tp" :class="typeClass(c.type)">{{ c.type }}</span></template>
             </el-table-column>
           </el-table>
           <div v-else class="empty">选择文件后显示预览</div>
@@ -423,7 +423,7 @@ onMounted(() => { if (activeTab.value === 'remote') db.loadDrivers() })
         </div>
         <el-table v-if="dbPreview" :data="dbPreview.rows" size="small" height="380" border v-loading="dbLoading">
           <el-table-column v-for="c in dbPreview.columns" :key="c.name" :prop="c.name" min-width="120">
-            <template #header><span class="cn">{{ c.name }}</span><span class="tp" :class="TYPE_CLASS[c.type] || 'chr'">{{ c.type }}</span></template>
+            <template #header><span class="cn">{{ c.name }}</span><span class="gg-tp" :class="typeClass(c.type)">{{ c.type }}</span></template>
           </el-table-column>
         </el-table>
         <div v-else class="empty">选择数据库文件后显示表与预览</div>
@@ -448,7 +448,7 @@ onMounted(() => { if (activeTab.value === 'remote') db.loadDrivers() })
         </div>
         <el-table v-if="clipPreview" :data="clipRows" size="small" height="340" border>
           <el-table-column v-for="c in clipPreview.columns" :key="c.name" :prop="c.name" min-width="120">
-            <template #header><span class="cn">{{ c.name }}</span><span class="tp" :class="TYPE_CLASS[c.type] || 'chr'">{{ c.type }}</span></template>
+            <template #header><span class="cn">{{ c.name }}</span><span class="gg-tp" :class="typeClass(c.type)">{{ c.type }}</span></template>
           </el-table-column>
         </el-table>
         <div v-else class="empty">点「解析预览」查看结果</div>
@@ -506,12 +506,6 @@ onMounted(() => { if (activeTab.value === 'remote') db.loadDrivers() })
 .pv-tabs button.on { color: var(--gg-brand); border-bottom-color: var(--gg-brand); font-weight: 600; }
 .pv-tabs button:disabled { opacity: .5; cursor: default; }
 .cn { margin-right: 5px; }
-.tp { font-size: 10px; border-radius: 3px; padding: 0 3px; line-height: 14px; }
-.tp.num { background: #e8f1fa; color: #2170b5; }
-.tp.chr { background: #fdf3e3; color: #c07f18; }
-.tp.fct { background: #eaf5e6; color: #3e8929; }
-.tp.lgl { background: #f3eaf8; color: #8d3fb0; }
-.tp.date { background: #fdeee3; color: #c55a11; }
 .raw-box { margin: 0; height: 340px; overflow: auto; background: #fbfcfe; border: 1px solid var(--gg-border); border-radius: 6px; padding: 10px; font-family: Consolas, monospace; font-size: 11.5px; color: var(--gg-text-2); white-space: pre-wrap; }
 .empty { color: var(--gg-text-4); font-size: 12px; padding: 36px; text-align: center; border: 1px dashed var(--gg-border); border-radius: 6px; }
 /* 弹窗内控件统一高度 32px（default 尺寸天然一致，这里兜底微调） */

@@ -271,6 +271,4 @@ const linetypeOpts = ['blank', 'solid', 'dashed', 'dotted', 'dotdash', 'longdash
 .p-ctl .p-num { width: 88px; flex-shrink: 0; }
 .p-ctl .p-num.el-input-number { width: 88px; }
 .p-ctl .p-num :deep(.el-input__inner) { text-align: left; padding-left: 6px; }
-/* 有滑块的行加高一点，让圆形手柄有上下呼吸空间 */
-.pp-row:has(.el-slider) { min-height: 34px; }
 </style>

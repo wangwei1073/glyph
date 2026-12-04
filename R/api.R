@@ -76,8 +76,8 @@ MIME_MAP <- c(
   tolower(trimws(sub("[/?#].*$", "", h)))
 }
 
-.request_guard <- function(req, state = NULL) {
-  st <- state %||% list()
+.request_guard <- function(req, state) {
+  st <- state
   host <- as.character(req$HTTP_HOST %||% "")
   # 1) Host 白名单：防 DNS 重绑定（evil.com 解析到 127.0.0.1 时 Host 仍是 evil.com）
   allowed <- st$allowed_hosts %||% c("127.0.0.1", "localhost", "::1")
@@ -141,9 +141,6 @@ ggspec_api_app <- function(state) {
     }
 
     ## ---- 扩展管理 ----
-    if (path == "/api/extensions" && method == "GET") {
-      return(json_response(list(ok = TRUE, extensions = ext_catalog())))
-    }
     # 启停扩展：会重建元数据注册表（扫描耗时约 0.5-1s）
     if (path == "/api/extensions/toggle" && method == "POST") {
       id <- as.character(body$id %||% "")
@@ -215,9 +212,6 @@ ggspec_api_app <- function(state) {
       db_disconnect(body$conn %||% "")
       return(json_response(list(ok = TRUE, connections = db_connections())))
     }
-    if (path == "/api/db/connections" && method == "GET") {
-      return(json_response(list(ok = TRUE, connections = db_connections())))
-    }
 
     ## ---- 元数据 ----
     if (path == "/api/meta" && method == "GET") {
@@ -242,8 +236,8 @@ ggspec_api_app <- function(state) {
       state$pending_code <- list(seq = state$code_seq, code = code,
                                  run = isTRUE(body$run),
                                  at = as.numeric(Sys.time()))
-      cat(sprintf("[code-push] seq=%d run=%s len=%d\n", state$code_seq,
-                  isTRUE(body$run), nchar(code)), file = stderr())
+      glog(sprintf("[code-push] seq=%d run=%s len=%d", state$code_seq,
+                   isTRUE(body$run), nchar(code)))
       return(json_response(list(ok = TRUE, seq = state$code_seq)))
     }
     if (path == "/api/code/pending" && method == "GET") {
@@ -255,11 +249,8 @@ ggspec_api_app <- function(state) {
     }
 
     ## ---- 工作区 ----
-    ## GET  返回当前工作区；POST { dir } 运行时切换（重新绑定各 store）
-    ## 传 dir = "" 表示退回安装目录。
-    if (path == "/api/workspace" && method == "GET") {
-      return(json_response(list(ok = TRUE, workspace = state$workspace)))
-    }
+    ## POST { dir } 运行时切换（重新绑定各 store）；dir = "" 表示退回安装目录。
+    ## 当前工作区随 GET /api/meta 一起返回，无需单独查询接口。
     if (path == "/api/workspace" && method == "POST") {
       # 只取第一个标量：防御性处理（不同客户端可能把 dir 传成数组或带尾部空白）
       want <- trimws(as.character(unlist(body$dir %||% "")))
@@ -408,6 +399,17 @@ ggspec_api_app <- function(state) {
       key <- .keyof(src)
       d <- apply_data_edits(d, state$edit_store$get(key))
       list(d = d, key = key)
+    }
+
+    # 基线表：build 与 export 用同一套请求字段构表
+    .table1_from_body <- function(body, d) {
+      .ggspec_table1(d,
+                     vars = body$vars %||% character(0),
+                     by = body$by %||% "",
+                     statId = body$statId %||% "mean_sd",
+                     addP = isTRUE(body$addP),
+                     includeOverall = isTRUE(body$includeOverall),
+                     digits = body$digits %||% 1L)
     }
 
     # 数据准备摘要（步骤影响 + 代码），界面展示用
@@ -591,15 +593,7 @@ ggspec_api_app <- function(state) {
       prep <- body$prep %||% list()
       pv <- tryCatch(.prepared_full(src, prep), error = function(e) e)
       if (inherits(pv, "error")) return(json_error(pv$message, 400))
-      res <- tryCatch(
-        .ggspec_table1(pv$d,
-                       vars = body$vars %||% character(0),
-                       by = body$by %||% "",
-                       statId = body$statId %||% "mean_sd",
-                       addP = isTRUE(body$addP),
-                       includeOverall = isTRUE(body$includeOverall),
-                       digits = body$digits %||% 1L),
-        error = function(e) e)
+      res <- tryCatch(.table1_from_body(body, pv$d), error = function(e) e)
       if (inherits(res, "error")) return(json_error(conditionMessage(res), 400))
       res$nrow <- nrow(pv$d)
       return(json_response(res))
@@ -611,15 +605,7 @@ ggspec_api_app <- function(state) {
       prep <- body$prep %||% list()
       pv <- tryCatch(.prepared_full(src, prep), error = function(e) e)
       if (inherits(pv, "error")) return(json_error(pv$message, 400))
-      res <- tryCatch(
-        .ggspec_table1(pv$d,
-                       vars = body$vars %||% character(0),
-                       by = body$by %||% "",
-                       statId = body$statId %||% "mean_sd",
-                       addP = isTRUE(body$addP),
-                       includeOverall = isTRUE(body$includeOverall),
-                       digits = body$digits %||% 1L),
-        error = function(e) e)
+      res <- tryCatch(.table1_from_body(body, pv$d), error = function(e) e)
       if (inherits(res, "error")) return(json_error(conditionMessage(res), 400))
       ex <- tryCatch(
         .ggspec_table1_export(res, format = body$format %||% "docx", out_dir = state$plot_dir),
@@ -770,14 +756,6 @@ ggspec_api_app <- function(state) {
                       error = function(e) e)
       if (inherits(out, "error")) return(json_error(conditionMessage(out), 400))
       return(json_response(list(ok = TRUE, code = out)))
-    }
-    if (path == "/api/packages/check" && method == "POST") {
-      pkgs <- as.character(unlist(body$packages %||% list()))
-      pkgs <- pkgs[nzchar(pkgs)]
-      ok <- vapply(pkgs, function(p) requireNamespace(p, quietly = TRUE), logical(1))
-      return(json_response(list(ok = TRUE,
-                                installed = pkgs[ok],
-                                missing = pkgs[!ok])))
     }
     if (path == "/api/rawrender" && method == "POST") {
       code <- body$code %||% ""
@@ -990,6 +968,23 @@ ggspec_api_app <- function(state) {
                                 count = state$edit_store$count(key))))
     }
     ## ---- 图库（pins）----
+    # 代码图缩略图：按保存的代码渲染一张落到 target；失败静默，由调用方检查文件是否生成
+    .pin_render_thumb <- function(code, ro, target) {
+      ro <- ro %||% list()
+      rr <- tryCatch(ggspec_render_rawcode(
+        as.character(code %||% ""), state,
+        as.integer(ro$width %||% 900), as.integer(ro$height %||% 560),
+        as.integer(ro$dpi %||% 150), png_dir = state$plot_dir),
+        error = function(e) NULL)
+      if (!is.null(rr) && nzchar(rr$pngUrl %||% "")) {
+        file.copy(file.path(state$plot_dir, basename(rr$pngUrl)), target, overwrite = TRUE)
+      }
+    }
+    # 代码图的数据快照：预览/缩略图渲染前装载，供代码里的 df 使用
+    .pin_load_data <- function(id) {
+      dp <- state$pin_store$data_path(id)
+      if (file.exists(dp)) state$raw_data <- tryCatch(readRDS(dp), error = function(e) state$raw_data)
+    }
     if (path == "/api/pins" && method == "GET") {
       return(json_response(list(ok = TRUE, pins = state$pin_store$list())))
     }
@@ -1070,16 +1065,7 @@ ggspec_api_app <- function(state) {
       }
       # 没有可用预览图时，用代码现场渲染一张作为缩略图
       if (!file.exists(state$pin_store$thumb_path(id))) {
-        ro <- body$renderOpts %||% list()
-        rr <- tryCatch(ggspec_render_rawcode(
-          code, state,
-          as.integer(ro$width %||% 900), as.integer(ro$height %||% 560),
-          as.integer(ro$dpi %||% 150), png_dir = state$plot_dir),
-          error = function(e) NULL)
-        if (!is.null(rr) && nzchar(rr$pngUrl %||% "")) {
-          file.copy(file.path(state$plot_dir, basename(rr$pngUrl)),
-                    state$pin_store$thumb_path(id), overwrite = TRUE)
-        }
+        .pin_render_thumb(code, body$renderOpts, state$pin_store$thumb_path(id))
       }
       return(json_response(list(ok = TRUE, id = id, pins = state$pin_store$list())))
     }
@@ -1091,20 +1077,11 @@ ggspec_api_app <- function(state) {
       if (!identical(as.character(it$type %||% "spec"), "code")) {
         return(json_response(list(ok = TRUE, type = "spec", specJson = it$specJson)))
       }
-      dp <- state$pin_store$data_path(id)
-      if (file.exists(dp)) state$raw_data <- tryCatch(readRDS(dp), error = function(e) state$raw_data)
+      .pin_load_data(id)
       # 旧条目缺缩略图：按保存的代码补渲染一张
       if (!file.exists(state$pin_store$thumb_path(id))) {
-        ro <- it$renderOpts %||% list()
-        rr <- tryCatch(ggspec_render_rawcode(
-          as.character((it$code %||% list())$text %||% ""), state,
-          as.integer(ro$width %||% 900), as.integer(ro$height %||% 560),
-          as.integer(ro$dpi %||% 150), png_dir = state$plot_dir),
-          error = function(e) NULL)
-        if (!is.null(rr) && nzchar(rr$pngUrl %||% "")) {
-          file.copy(file.path(state$plot_dir, basename(rr$pngUrl)),
-                    state$pin_store$thumb_path(id), overwrite = TRUE)
-        }
+        .pin_render_thumb((it$code %||% list())$text, it$renderOpts,
+                          state$pin_store$thumb_path(id))
       }
       thumb_ok <- file.exists(state$pin_store$thumb_path(id))
       return(json_response(list(
@@ -1123,17 +1100,8 @@ ggspec_api_app <- function(state) {
         it <- tryCatch(state$pin_store$list_full()[[id]], error = function(e) NULL)
         if (!is.null(it)) {
           if (identical(as.character(it$type %||% "spec"), "code")) {
-            dp <- state$pin_store$data_path(id)
-            if (file.exists(dp)) state$raw_data <- tryCatch(readRDS(dp), error = function(e) state$raw_data)
-            ro <- it$renderOpts %||% list()
-            rr <- tryCatch(ggspec_render_rawcode(
-              as.character((it$code %||% list())$text %||% ""), state,
-              as.integer(ro$width %||% 900), as.integer(ro$height %||% 560),
-              as.integer(ro$dpi %||% 150), png_dir = state$plot_dir),
-              error = function(e) NULL)
-            if (!is.null(rr) && nzchar(rr$pngUrl %||% "")) {
-              file.copy(file.path(state$plot_dir, basename(rr$pngUrl)), full, overwrite = TRUE)
-            }
+            .pin_load_data(id)
+            .pin_render_thumb((it$code %||% list())$text, it$renderOpts, full)
           } else if (nzchar(as.character(it$specJson %||% ""))) {
             sp <- tryCatch(jsonlite::fromJSON(as.character(it$specJson), simplifyVector = FALSE),
                            error = function(e) NULL)

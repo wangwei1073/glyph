@@ -138,10 +138,6 @@ function setProp(name, prop, v) {
   else setElement(name, null)
 }
 
-function propSchemaFor(type, prop) {
-  return (meta.themePropSchema[type] || []).find(p => p.name === prop) || { name: prop, widget: 'text' }
-}
-
 // value 型元素编辑
 function setRawValue(name, v) {
   setElement(name, v === null ? null : v)

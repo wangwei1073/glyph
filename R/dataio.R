@@ -62,7 +62,6 @@ DataStore <- local({
       dir.create(dir, showWarnings = FALSE, recursive = TRUE)
       .load()
     },
-    dir = function() .dir,
     add = function(df, label, origin = NULL) {
       if (!".gg_rid" %in% names(df)) df <- ggspec_with_rid(df)
       .counter <<- .counter + 1L
@@ -85,9 +84,7 @@ DataStore <- local({
     info = function(id) {
       it <- .items[[id]]
       if (is.null(it)) return(NULL)
-      list(type = "user", id = it$id, name = it$id, label = it$label,
-           nrow = it$nrow, ncol = it$ncol, package = NULL,
-           origin = it$origin %||% NULL)
+      .info_wrap(it)
     },
     list = function() lapply(names(.items), function(id) .info_wrap(.items[[id]])),
     remove = function(id) {
@@ -437,8 +434,6 @@ data_prep_summary <- function(df, prep) {
   list(steps = r$steps, nrow = if (is.null(r$df)) 0 else nrow(r$df),
        ncol = if (is.null(r$df)) 0 else ncol(r$df), code = r$code)
 }
-
-# （旧版 data_prepare 独立实现已删除——与 data_prep_summary 合并为下方单一引擎 .prep_run）
 
 # 汇总数据来源（内置 + 用户上传）
 data_sources <- function() {

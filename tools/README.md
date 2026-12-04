@@ -10,6 +10,7 @@
 | `manual_build.mjs` / `manual_shots*.mjs` / `manual_verify.mjs` | 生成用户手册（`docs/manual/`）：截图 → 组装 HTML/PDF |
 | `make_release.mjs` | 发布打包：`git archive` 干净源码树 + dist → `releases/glyph-<版本>.zip` |
 | `test_host.mjs` | 单独验证 DSH 插件宿主半（加载 → 控制服务 → Glyph 进程 → 自动 stop 退出） |
+| `shot_cdp.mjs` / `shot_html.mjs` | 通用截图工具：CDP 驱动无头 Edge 给运行中的界面 / 静态 HTML 截图 |
 
 ## 代码健康诊断（可复用）
 
@@ -20,20 +21,23 @@
 | `find_dup_r.R` | 找 R/ 下同名函数多处定义（source 顺序静默覆盖隐患） |
 | `del_block.mjs` | 按签名正则 + 花括号配平，**就地删除**一个 `{…}` 块（通用重构助手，具破坏性，先提交再跑） |
 
-## 一次性检查脚本（check_*.mjs / test_*.mjs / probe_*）
+## 一次性界面验证
 
-其余 20+ 个 `check_*` / `test_*` / `probe_*` / `shot_*`（含 `check_insert.mjs` 等）是**开发过程中的手工验证脚本**：
-起一个临时 Edge 实例走 CDP 驱动页面、打印 JSON 供人工比对，**没有断言、永远 exit 0**，
-不能算自动化测试。特征：
+改前端 UI 时，用 `shot_cdp.mjs` 起一个临时 Edge 实例截图核对即可：
 
-- 依赖 Windows + Edge（硬编码 Edge 路径）+ Node ≥ 21（原生 WebSocket）
-- 假定 Glyph 服务已在 `127.0.0.1:4321` 运行（先 `Rscript run.R --no-browser`）
-- 互相复制粘贴同一段 CDP 样板（约 20 行）——新写脚本建议抽成共享 helper 再加
+```bash
+Rscript run.R --no-browser        # 另开终端，服务跑在 127.0.0.1:4321
+node tools/shot_cdp.mjs myshot 1600 900
+```
 
-改前端 UI 时可参考对应名字的脚本（如 `check_workspace_ui.mjs` 验证工作区切换、
-`test_drag.mjs` 验证拖拽），跑完后记得删 `%TEMP%` 里的 `gg-*` 临时浏览器 profile。
+脚本假定 Edge 安装在 `C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`、Node ≥ 21（原生 WebSocket）。
+用完记得删 `%TEMP%` 里的 `gg-cdp-profile` 临时浏览器 profile。
+
+> 历史上曾有 20+ 个 `check_*` / `test_*` 专项脚本（每个只验证一处改动、无断言、永远 exit 0）。
+> 它们已删除，需要时从 git 历史里取。
 
 ## 存档
 
 - `extension-eval/` + `fetch_ext_gallery.R` + `ggplot2_extensions_170.csv`：
   2026-11 扩展包可行性调研的输入与探针脚本（结论见 `docs/history/EXTENSIONS_ASSESSMENT.md`）。
+- `probe_theme_args.R` / `probe_theme_values.R`：主题元素取值探针，`R/registry_meta.R` 的默认值出处。

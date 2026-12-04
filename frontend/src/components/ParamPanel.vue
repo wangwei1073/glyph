@@ -154,7 +154,6 @@ function setPositionParam(name, v) {
   font-size: 11px; font-weight: 600;
   color: var(--gg-text-3, #6b7480);
 }
-.pp-tip { font-weight: 400; color: var(--gg-text-4, #98a1ab); }
 .pp-empty { padding: 8px 12px; font-size: 12px; color: var(--el-text-color-secondary); }
 
 /* 滑块行加高，圆形手柄不贴上下边 */

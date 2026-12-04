@@ -1,14 +1,12 @@
 <script setup>
 // 底部工具区：保存状态 / 项目操作 / 暗色模式 / 退出服务
 // 渲染与自动/手动切换已移到画布顶栏（Canvas.vue），此处不再重复。
-// compact=true 时用于左栏收起后的侧边浮层。
 import { ref, computed } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { useSpecStore } from '../stores/spec'
 import { shutdownServer } from '../api'
 
-const props = defineProps({
-  compact: { type: Boolean, default: false },  // 侧边浮层模式：只放核心按钮
+defineProps({
   mini: { type: Boolean, default: false }     // 左窄栏模式：图标纵向排列
 })
 const emit = defineEmits(['project'])
@@ -63,7 +61,7 @@ async function quitApp() {
 </script>
 
 <template>
-  <div class="act-bar" :class="{ compact, mini }">
+  <div class="act-bar" :class="{ mini }">
     <!-- 左：项目保存状态 -->
     <el-tooltip :content="saveHint" placement="top">
       <span class="gg-save-state" :class="{ dirty: spec.dirty, empty: !hasCanvas }">
@@ -111,10 +109,6 @@ async function quitApp() {
   background: var(--gg-panel);
   overflow: hidden;
 }
-.act-bar.compact {
-  height: auto; flex-direction: column; align-items: stretch; gap: 5px;
-  border: 1px solid var(--gg-border); border-radius: 8px; padding: 6px;
-}
 .act-spacer { flex: 1 1 auto; min-width: 4px; }
 /* 右侧动作组：统一间距。Element 默认给相邻按钮加 12px margin-left，必须清掉 */
 .act-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
@@ -124,7 +118,7 @@ async function quitApp() {
 /* 退出按钮：hover 才显警示色，平时与会话其它次要按钮同级 */
 .act-quit:hover { color: #c0392b; background: rgba(192, 57, 43, .08); }
 @media (max-width: 1240px) {
-  .act-bar:not(.compact) .act-label { display: none; }
+  .act-bar:not(.mini) .act-label { display: none; }
 }
 
 /* 保存状态点（提示信息靠左） */

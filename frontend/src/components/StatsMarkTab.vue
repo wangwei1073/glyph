@@ -6,7 +6,7 @@ import { ElMessage } from 'element-plus'
 import { useSpecStore } from '../stores/spec'
 import { useUiStore } from '../stores/ui'
 import { sigPlan } from '../api'
-import { num } from '../statsShared'
+import { num, stars } from '../statsShared'
 
 const props = defineProps({
   active: { type: Boolean, default: false },   // 本页签是否处于打开状态
@@ -65,16 +65,6 @@ watch(() => JSON.stringify((spec.spec.layers || []).map(l => [l.params?.outliers
   })
 watch(() => props.active, (v) => { if (v) loadSigPlan() })
 
-// 依据 L2 的检验结果或统一模板生成标注文字（逻辑与原 StatsPanel 完全一致）
-function starOf(p) {
-  if (p === null || p === undefined || Number.isNaN(Number(p))) return 'n.s.'
-  const n = Number(p)
-  if (n < 0.001) return '***'
-  if (n < 0.01) return '**'
-  if (n < 0.05) return '*'
-  return 'n.s.'
-}
-
 function labelFor(pair) {
   if (sigLabelMode.value === 'custom') return sigCustomLabel.value || '*'
   const [g1, g2] = String(pair || '').split('||')
@@ -86,8 +76,8 @@ function labelFor(pair) {
     if (p === null || p === undefined) return 'p = ?'
     return p < 0.0001 ? 'p < 0.0001' : `p = ${Number(p).toFixed(4)}`
   }
-  // stars：优先用两两比较的 p；没有则退回整体检验 p
-  return starOf(p)
+  // stars：优先用两两比较的 p；没有则退回整体检验 p（缺失 p 显示 n.s.）
+  return stars(p) || 'n.s.'
 }
 
 // 切换「标注形态」后，已添加的标注也同步（括号 <-> 文字）

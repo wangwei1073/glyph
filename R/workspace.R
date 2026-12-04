@@ -68,9 +68,7 @@ WORKSPACE <- local({
       .root <<- if (.explicit) r else app_root
       layout_of(.root)
     },
-    root = function() .root,
     is_explicit = function() .explicit,
-    layout = function() layout_of(.root),
     layout_for = function(root) layout_of(root),
     id = function() id_of(.root),
     id_for = function(root) id_of(root),
@@ -107,6 +105,5 @@ bind_workspace <- function(state, root, migrate = TRUE) {
   Pins$bind(lay$pins_file)
   EditStore$bind(lay$edits)
   ext_state_bind(lay$extensions)
-  state$pin_file <- lay$pins_file
   invisible(lay)
 }

@@ -199,7 +199,7 @@ ggspec_render_preview <- function(spec, meta, state, width, height, dpi, png_dir
   if (is.data.frame(x)) return(nrow(x))
   if (is.list(x) && length(x)) {
     vals <- vapply(x, function(d) if (is.data.frame(d)) nrow(d) else 0L, integer(1))
-    return(max(vals) %||% 0L)
+    return(max(vals))
   }
   0L
 }

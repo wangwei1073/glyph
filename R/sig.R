@@ -38,20 +38,6 @@
   NULL
 }
 
-# 判断 x 是否离散：优先看数据列类型，其次看图层是否强制 group
-.ggspec_is_discrete_x <- function(spec, x) {
-  if (is.null(x)) return(FALSE)
-  state <- attr(spec, "state")
-  if (!is.null(state)) {
-    d <- tryCatch(ggspec_resolve_data(spec, state), error = function(e) NULL)
-    if (!is.null(d) && x %in% names(d)) {
-      v <- d[[x]]
-      return(is.factor(v) || is.character(v) || is.logical(v))
-    }
-  }
-  FALSE
-}
-
 ## ---- y 位置计算 -------------------------------------------------------------
 # 依据 y 列取值范围推算标注起点与步进
 # 箱线图隐藏离群点时，标注应贴着「须线」而不是被极端值顶高

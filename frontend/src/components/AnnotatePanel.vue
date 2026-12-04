@@ -1,6 +1,5 @@
 <script setup>
 // 注释面板：annotate() / annotation_* 函数
-import { ref } from 'vue'
 import { useMetaStore } from '../stores/meta'
 import { useSpecStore } from '../stores/spec'
 import ParamControl from './ParamControl.vue'

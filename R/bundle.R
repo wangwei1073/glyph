@@ -2,6 +2,14 @@
 # 一次导出：图（PNG+PDF）+ 原始数据 CSV + 可运行代码 + sessionInfo + 图注草稿 + 项目文件
 # 全部打成一个 zip，解压后 `Rscript figure.R` 即可复现。
 
+# "pkg 版本" 串；包未安装时返回 absent（按 %s 填入包名的模板，缺省空串）
+.pkg_ver <- function(p, absent = "") {
+  if (!requireNamespace(p, quietly = TRUE)) {
+    return(if (nzchar(absent)) sprintf(absent, p) else "")
+  }
+  sprintf("%s %s", p, as.character(utils::packageVersion(p)))
+}
+
 ggspec_bundle <- function(spec, meta, state, width = 1600, height = 1000,
                           dpi = 300, format = "png", journal = NULL, project_id = NULL,
                           code = NULL) {
@@ -69,10 +77,6 @@ ggspec_bundle <- function(spec, meta, state, width = 1600, height = 1000,
   tpl <- journal_get(journal)
   w_mm <- round(width / max(dpi, 1) * 25.4, 1)
   h_mm <- round(height / max(dpi, 1) * 25.4, 1)
-  pkg_ver <- function(p) {
-    if (!requireNamespace(p, quietly = TRUE)) return(NULL)
-    sprintf("%s %s", p, as.character(packageVersion(p)))
-  }
   # 依赖包清单：spec 路径用生成器给的；代码图路径从代码里的 library() 解析
   if (is_code) {
     hits <- regmatches(code, gregexpr("library\\(\\s*[\"']?([A-Za-z0-9._]+)", code, perl = TRUE))[[1]]
@@ -81,7 +85,7 @@ ggspec_bundle <- function(spec, meta, state, width = 1600, height = 1000,
   } else {
     pkgs <- unique(c("ggplot2", sub("^library\\((.*)\\)$", "\\1", gen$packages %||% character(0))))
   }
-  ver_line <- paste(Filter(Negate(is.null), vapply(pkgs, pkg_ver, "")), collapse = " · ")
+  ver_line <- paste(Filter(nzchar, vapply(pkgs, .pkg_ver, "")), collapse = " · ")
   # 数据文件校验哈希：审稿返修时核对数据版本用
   data_hash <- if (is_user)
     tryCatch(as.character(tools::md5sum(file.path(bdir, "data.csv"))), error = function(e) NULL)
@@ -177,15 +181,10 @@ ggspec_full_script <- function(spec, meta, state, code = NULL) {
     body_lines <- gen$code
     pkgs <- unique(c("ggplot2", sub("^library\\((.*)\\)$", "\\1", gen$packages %||% character(0))))
   }
-  pkg_ver <- function(p) {
-    if (!requireNamespace(p, quietly = TRUE))
-      return(sprintf("%s (未安装)", p))
-    sprintf("%s %s", p, as.character(utils::packageVersion(p)))
-  }
   header <- c(
     "# 由 Glyph 生成的完整复现脚本",
     sprintf("# 生成时间：%s | %s", format(Sys.time(), "%Y-%m-%d %H:%M"), R.version.string),
-    sprintf("# 依赖包：%s", paste(vapply(pkgs, pkg_ver, ""), collapse = ", ")),
+    sprintf("# 依赖包：%s", paste(vapply(pkgs, .pkg_ver, "", absent = "%s (未安装)"), collapse = ", ")),
     sprintf("# 缺包时先运行：install.packages(c(%s))",
             paste(sprintf('"%s"', pkgs), collapse = ", ")),
     "",
