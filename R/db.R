@@ -205,25 +205,244 @@ db_tables <- function(conn_id) {
   })
 }
 
-.db_clean_sql <- function(sql) {
-  s <- trimws(as.character(sql)[1])
-  s <- sub(";\\s*$", "", s)
-  if (!nzchar(s)) stop("SQL 为空")
-  if (grepl(";", s, fixed = TRUE)) stop("只允许单条 SELECT 查询（不要包含分号）")
-  if (!grepl("^\\s*(select|with)\\b", s, ignore.case = TRUE)) stop("只允许 SELECT / WITH 查询")
-  # 先剥掉字符串字面量与引号标识符再查关键字，避免 WHERE note = '请 update 记录' 这类误报
-  stripped <- gsub("'(?:[^']|'')*'", "''", s, perl = TRUE)   # 单引号字符串（含 '' 转义）
-  stripped <- gsub('"[^"]*"', '""', stripped)                # 双引号标识符
-  stripped <- gsub("`[^`]*`", "``", stripped)                # MySQL 反引号
+# 只读 SQL 守卫（P2-4）
+# 只凭关键字/正则无法安全剥字面量：MySQL 单引号内支持反斜杠转义（\'），
+# PG 支持 E'...' 与 $tag$...$tag$。这里按字符扫描，把字符串字面量、引号标识符
+# 和注释替换成占位符，只留下真正可执行的 SQL 文本再检查。
+#   postgres: '' 与 E'...' 的反斜杠转义、$tag$ 字符串、"" 标识符、-- 与 /* */
+#   mysql:    单/双引号内反斜杠与重复引号转义、`...` 标识符、-- (后接空白)、#、/* */
+#   generic:  方言未知时同时用两套规则检查，宁严勿漏
+.db_sql_outside <- function(sql, mode = c("generic", "postgres", "mysql")) {
+  mode <- match.arg(mode)
+  ch <- strsplit(enc2utf8(as.character(sql)[1]), "", fixed = TRUE)[[1]]
+  n <- length(ch)
+  if (!n) return("")
+  bs_mode <- mode %in% c("mysql", "generic")
+  dollar_mode <- mode %in% c("postgres", "generic")
+  hash_mode <- mode %in% c("mysql", "generic")
+  backtick_mode <- mode %in% c("mysql", "generic")
+  dash_requires_ws <- identical(mode, "mysql")
+  out <- character(2L * n + 16L)
+  j <- 0L
+  i <- 1L
+  push <- function(s) {
+    j <<- j + 1L
+    out[j] <<- s
+  }
+  while (i <= n) {
+    c1 <- ch[i]
+    # -- 行注释（MySQL 要求 -- 后接空白/控制字符才算注释）
+    if (c1 == "-" && i < n && ch[i + 1L] == "-" &&
+        (!dash_requires_ws || i + 2L > n || ch[i + 2L] %in% c(" ", "\t", "\n", "\r", "\f", "\v"))) {
+      i <- i + 2L
+      while (i <= n && !ch[i] %in% c("\n", "\r")) i <- i + 1L
+      push(" ")
+      next
+    }
+    if (hash_mode && c1 == "#") {
+      while (i <= n && !ch[i] %in% c("\n", "\r")) i <- i + 1L
+      push(" ")
+      next
+    }
+    # /* ... */ 块注释（不按 PG 的嵌套规则吞内容：多暴露只会多拦，不会漏拦）
+    if (c1 == "/" && i < n && ch[i + 1L] == "*") {
+      # MySQL/MariaDB 的 /*! ... */、/*M! ... */ 是会被执行的注释，
+      # 不能当普通注释剥掉；跳过标记后让内容继续参与检查。
+      if (hash_mode && i + 3L <= n && ch[i + 2L] == "!") {
+        i <- i + 3L
+        while (i <= n && grepl("^[0-9]$", ch[i])) i <- i + 1L
+        push(" ")
+        next
+      }
+      if (hash_mode && i + 4L <= n && ch[i + 2L] == "M" && ch[i + 3L] == "!") {
+        i <- i + 4L
+        while (i <= n && grepl("^[0-9]$", ch[i])) i <- i + 1L
+        push(" ")
+        next
+      }
+      i <- i + 2L
+      while (i <= n) {
+        if (ch[i] == "*" && i < n && ch[i + 1L] == "/") {
+          i <- i + 2L
+          break
+        }
+        i <- i + 1L
+      }
+      push(" ")
+      next
+    }
+    if (c1 == "'") {
+      esc <- bs_mode
+      if (!esc && i > 1L && ch[i - 1L] %in% c("E", "e") &&
+          (i == 2L || !grepl("^[A-Za-z0-9_$]$", ch[i - 2L]))) esc <- TRUE
+      i <- i + 1L
+      closed <- FALSE
+      while (i <= n) {
+        if (esc && ch[i] == "\\") {
+          i <- i + 2L
+          next
+        }
+        if (ch[i] == "'") {
+          if (i < n && ch[i + 1L] == "'") {
+            i <- i + 2L
+            next
+          }
+          i <- i + 1L
+          closed <- TRUE
+          break
+        }
+        i <- i + 1L
+      }
+      if (!closed) stop("SQL 字符串字面量未闭合")
+      push("''")
+      next
+    }
+    if (c1 == '"') {
+      i <- i + 1L
+      closed <- FALSE
+      qbuf <- character(n)
+      qn <- 0L
+      while (i <= n) {
+        if (bs_mode && ch[i] == "\\") {
+          if (i < n) { qn <- qn + 1L; qbuf[qn] <- ch[i + 1L] }
+          i <- i + 2L
+          next
+        }
+        if (ch[i] == '"') {
+          if (i < n && ch[i + 1L] == '"') {
+            qn <- qn + 1L; qbuf[qn] <- '"'
+            i <- i + 2L
+            next
+          }
+          i <- i + 1L
+          closed <- TRUE
+          break
+        }
+        qn <- qn + 1L
+        qbuf[qn] <- ch[i]
+        i <- i + 1L
+      }
+      if (!closed) stop("SQL 标识符/字符串未闭合")
+      # 引号标识符一般剥掉避免关键字误伤；但 "pg_read_file"(...) 这种引用
+      # 合法函数名的写法不能借引号绕过副作用函数黑名单。
+      la <- i
+      while (la <= n && ch[la] %in% c(" ", "\t", "\n", "\r", "\f", "\v")) la <- la + 1L
+      if (la <= n && ch[la] == "(") {
+        push(paste0(" ", paste(qbuf[seq_len(qn)], collapse = ""), " "))
+      } else {
+        push('""')
+      }
+      next
+    }
+    if (backtick_mode && c1 == "`") {
+      i <- i + 1L
+      closed <- FALSE
+      qbuf <- character(n)
+      qn <- 0L
+      while (i <= n) {
+        if (ch[i] == "`") {
+          if (i < n && ch[i + 1L] == "`") {
+            qn <- qn + 1L; qbuf[qn] <- "`"
+            i <- i + 2L
+            next
+          }
+          i <- i + 1L
+          closed <- TRUE
+          break
+        }
+        qn <- qn + 1L
+        qbuf[qn] <- ch[i]
+        i <- i + 1L
+      }
+      if (!closed) stop("SQL 标识符未闭合")
+      la <- i
+      while (la <= n && ch[la] %in% c(" ", "\t", "\n", "\r", "\f", "\v")) la <- la + 1L
+      if (la <= n && ch[la] == "(") {
+        push(paste0(" ", paste(qbuf[seq_len(qn)], collapse = ""), " "))
+      } else {
+        push("``")
+      }
+      next
+    }
+    if (dollar_mode && c1 == "$") {
+      k <- i + 1L
+      tag <- NULL
+      if (k <= n && ch[k] == "$") {
+        tag <- c("$", "$")
+        after <- k + 1L
+      } else if (k <= n && grepl("^[A-Za-z_]$", ch[k])) {
+        k <- k + 1L
+        while (k <= n && grepl("^[A-Za-z0-9_]$", ch[k])) k <- k + 1L
+        if (k <= n && ch[k] == "$") {
+          tag <- c("$", ch[(i + 1L):(k - 1L)], "$")
+          after <- k + 1L
+        }
+      }
+      if (!is.null(tag)) {
+        tl <- length(tag)
+        found <- NA_integer_
+        k <- after
+        while (k + tl - 1L <= n) {
+          if (ch[k] == "$" && all(ch[k:(k + tl - 1L)] == tag)) {
+            found <- k
+            break
+          }
+          k <- k + 1L
+        }
+        if (is.na(found)) stop("SQL dollar-quoted 字符串未闭合")
+        i <- found + tl
+        push("''")
+        next
+      }
+    }
+    push(c1)
+    i <- i + 1L
+  }
+  paste(out[seq_len(j)], collapse = "")
+}
+
+.db_sql_guard_reason <- function(stripped) {
+  x <- trimws(stripped)
+  if (endsWith(x, ";")) x <- trimws(sub(";\\s*$", "", x))
+  if (!nzchar(x) || !grepl("^\\s*(select|with)\\b", x, ignore.case = TRUE)) return("only_select")
+  if (grepl(";", x, fixed = TRUE)) return("multi_statement")
   # 名称级守卫之外再挡写操作：WITH ... INSERT / SELECT ... INTO 这类以 SELECT/WITH
-  # 开头的变体也必须拦下；setval/set_config 是能在 SELECT 里调用的写函数。
-  # \b 保证 update_time 之类的列名不误伤（下划线是单词字符）；
-  # 不拦 replace() 等读函数 —— REPLACE INTO 语句以 REPLACE 开头，已被前缀检查拒绝。
-  if (grepl(paste0("\\b(into|insert|update|delete|merge|truncate|create|alter|drop|",
-                   "grant|revoke|copy|call|exec|execute|do|set|reset|lock|",
-                   "vacuum|analyze|analyse|setval|set_config)\\b"),
-            stripped, ignore.case = TRUE)) {
-    stop("只读查询：不允许包含写操作或 DDL 关键字")
+  # 开头的变体也必须拦下；下面这些函数能在 SELECT 里产生副作用（读写文件、发通知、
+  # 改序列、终止会话等），同样不允许。\b 保证 update_time 之类的列名不误伤。
+  kws <- c("into", "outfile", "dumpfile",
+           "insert", "update", "delete", "merge", "truncate", "create", "alter", "drop",
+           "grant", "revoke", "copy", "call", "exec", "execute", "do", "set", "reset",
+           "lock", "vacuum", "analyze", "analyse",
+           "setval", "set_config", "nextval", "load_file",
+           "pg_read_file", "pg_ls_dir", "pg_stat_file", "pg_read_binary_file",
+           "lo_import", "lo_export", "lo_create", "lo_unlink",
+           "dblink", "dblink_exec", "pg_terminate_backend", "pg_cancel_backend",
+           "pg_reload_conf", "pg_sleep", "pg_notify",
+           "pg_advisory_lock", "pg_advisory_xact_lock",
+           "pg_advisory_lock_shared", "pg_advisory_xact_lock_shared")
+  pat <- paste0("\\b(", paste(kws, collapse = "|"), ")\\b")
+  if (grepl(pat, x, ignore.case = TRUE, perl = TRUE)) return("write_or_side_effect")
+  NULL
+}
+
+.db_clean_sql <- function(sql, driver = NULL) {
+  if (!length(sql) || is.na(sql[1])) stop("SQL 为空")
+  s <- trimws(as.character(sql)[1])
+  if (!nzchar(s)) stop("SQL 为空")
+  while (grepl(";\\s*$", s)) s <- trimws(sub(";\\s*$", "", s))
+  if (!nzchar(s)) stop("SQL 为空")
+  drv <- as.character(driver %||% "")[1]
+  modes <- if (identical(drv, "postgres")) "postgres"
+           else if (identical(drv, "mysql")) "mysql"
+           else if (is.na(drv) || !nzchar(drv)) "generic"
+           else c("postgres", "mysql")   # ODBC 等未知方言：两套规则都过一遍
+  bad <- Filter(Negate(is.null),
+                lapply(modes, function(m) .db_sql_guard_reason(.db_sql_outside(s, m))))
+  if (length(bad)) {
+    codes <- unique(unlist(bad, use.names = FALSE))
+    if ("only_select" %in% codes) stop("只允许 SELECT / WITH 查询")
+    if ("multi_statement" %in% codes) stop("只允许单条 SELECT 查询（不要包含分号）")
+    stop("只读查询：不允许包含写操作、DDL 或带副作用的函数")
   }
   s
 }
@@ -232,7 +451,7 @@ db_preview <- function(conn_id, schema = "", table = "", sql = "", limit = 100) 
   c <- .db_conn(conn_id)
   limit <- max(1L, min(as.integer(limit %||% 100), 1000L))
   if (nzchar(sql %||% "")) {
-    s <- .db_clean_sql(sql)
+    s <- .db_clean_sql(sql, c$driver)
     q <- sprintf("SELECT * FROM (%s) glyph_sub LIMIT %d", s, limit)
   } else {
     if (!nzchar(table %||% "")) stop("缺少表名或 SQL")
@@ -251,7 +470,7 @@ db_import <- function(conn_id, schema = "", table = "", sql = "", label = NULL, 
   c <- .db_conn(conn_id)
   limit <- max(1L, min(as.integer(limit %||% 1000000L), 1000000L))
   if (nzchar(sql %||% "")) {
-    s <- .db_clean_sql(sql)
+    s <- .db_clean_sql(sql, c$driver)
     q <- sprintf("SELECT * FROM (%s) glyph_sub LIMIT %d", s, limit)
     table_name <- ""
   } else {

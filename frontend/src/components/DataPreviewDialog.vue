@@ -55,24 +55,34 @@ const prepChips = computed(() => {
   return chips
 })
 
+let loadSeq = 0
 async function load() {
+  const token = ++loadSeq
   const cur = data.current
-  if (!cur || cur.type === 'none') { rows.value = []; cols.value = []; total.value = 0; return }
+  if (!cur || cur.type === 'none') {
+    rows.value = []; cols.value = []; total.value = 0; rowIds.value = []
+    editCount.value = 0; loading.value = false
+    return
+  }
   loading.value = true
   try {
     const src = cur.type === 'dataset' ? { type: 'dataset', name: cur.name } : { type: 'user', id: cur.name }
     const d = await previewData(src, buildPrep(spec.spec.data),
       { start: (page.value - 1) * pageSize.value + 1, length: pageSize.value,
         sortCol: sortCol.value || null, asc: sortAsc.value })
+    if (token !== loadSeq) return
     rows.value = d.rows || []
     cols.value = d.columns || []
     total.value = d.nrow || 0
     rowIds.value = d.rowIds || []
-    editCount.value = await fetchEditCount()
+    const count = await fetchEditCount()
+    if (token !== loadSeq) return
+    editCount.value = count
   } catch (e) {
+    if (token !== loadSeq) return
     ElMessage.error('预览加载失败: ' + e.message)
   } finally {
-    loading.value = false
+    if (token === loadSeq) loading.value = false
   }
 }
 
@@ -247,7 +257,7 @@ watch(() => props.visible, (v) => {
   }
 })
 watch([page, pageSize], load)
-watch(() => `${data.srcKey}|${spec.spec.data.filter}|${spec.spec.data.sample}|${(spec.spec.data.mutate || []).map(m => m.expr).join('|')}`,
+watch(() => `${data.srcKey}|${JSON.stringify(buildPrep(spec.spec.data))}`,
   (nv, ov) => { if (props.visible && nv !== ov) { page.value = 1; load() } })
 
 function scrollFocus() {

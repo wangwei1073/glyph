@@ -47,23 +47,32 @@ function addScale(aes) {
   spec.addScale(aes)
   showAdd.value = false
 }
-function setType(sc, type) {
-  sc.auto = false
-  sc.type = type
-  sc.params = {}
+function setType(i, type) {
+  spec.setScale(i, { auto: false, type, params: {} }, 'type')
 }
-function setParam(sc, name, v) {
-  sc.auto = false
-  if (v === null) delete sc.params[name]
-  else sc.params[name] = v
+function setParam(i, name, v) {
+  spec.setScaleParam(i, name, v)
 }
-function removeScale(sc) {
-  spec.removeScale(sc._i)
+function removeScale(i) {
+  spec.removeScale(i)
+}
+// 标度的非参数字段（position / secAxis.*）：走 store 才能进撤销历史
+function setScaleField(i, key, v) {
+  spec.setScale(i, { [key]: v }, key)
+}
+function setSec(i, key, v) {
+  const sc = spec.spec.scales[i]
+  if (!sc || !sc.secAxis) return
+  spec.setScale(i, { secAxis: { ...sc.secAxis, [key]: v } }, `secAxis:${key}`)
 }
 
 // 次轴
-function toggleSec(sc) {
-  sc.secAxis = sc.secAxis ? null : { transform: '~ .', name: '', breaks: null, labels: null }
+function toggleSec(i) {
+  const sc = spec.spec.scales[i]
+  if (!sc) return
+  spec.setScale(i, {
+    secAxis: sc.secAxis ? null : { transform: '~ .', name: '', breaks: null, labels: null }
+  })
 }
 
 const label = (sc) => {
@@ -92,7 +101,7 @@ const label = (sc) => {
     </div>
 
     <el-collapse v-model="activeAes">
-      <el-collapse-item v-for="sc in spec.spec.scales" :key="sc.aes" :name="sc.aes">
+      <el-collapse-item v-for="(sc, si) in spec.spec.scales" :key="sc.aes" :name="sc.aes">
         <template #title>
           <span class="sc-title">
             {{ meta.aesByName[sc.aes]?.label || sc.aes }}
@@ -103,7 +112,7 @@ const label = (sc) => {
         <div class="p-row">
           <label>标度函数</label>
           <el-select :model-value="sc.type" size="small" filterable style="width:100%"
-            placeholder="选择 scale 类型" @update:model-value="setType(sc, $event)">
+            placeholder="选择 scale 类型" @update:model-value="setType(si, $event)">
             <el-option-group v-for="pkg in scalePkgs" :key="pkg"
               :label="pkgLabel(pkg)">
               <el-option v-for="t in meta.scaleTypesOf(sc.aes).filter(x => x.package === pkg)"
@@ -112,7 +121,7 @@ const label = (sc) => {
               </el-option>
             </el-option-group>
           </el-select>
-          <el-button size="small" text type="danger" @click="removeScale(sc)">
+          <el-button size="small" text type="danger" @click="removeScale(si)">
             <el-icon><Delete /></el-icon>
           </el-button>
         </div>
@@ -123,7 +132,7 @@ const label = (sc) => {
             :key="p.name" class="p-row">
             <label>{{ p.label }}</label>
             <ParamControl :schema="p" :model-value="sc.params[p.name] ?? null"
-              @update:model-value="setParam(sc, p.name, $event)" />
+              @update:model-value="setParam(si, p.name, $event)" />
           </div>
 
           <div class="gg-subhead">通用参数</div>
@@ -131,13 +140,13 @@ const label = (sc) => {
             :key="p.name" class="p-row">
             <label>{{ p.label }}</label>
             <ParamControl :schema="p" :model-value="sc.params[p.name] ?? null"
-              @update:model-value="setParam(sc, p.name, $event)" />
+              @update:model-value="setParam(si, p.name, $event)" />
           </div>
 
           <div v-if="['x', 'y'].includes(sc.aes)" class="p-row">
             <label>轴位置</label>
             <el-select :model-value="sc.position || ''" size="small" style="width:120px" clearable
-              placeholder="默认" @update:model-value="sc.position = $event || ''">
+              placeholder="默认" @update:model-value="(v) => setScaleField(si, 'position', v || '')">
               <el-option v-for="p in (sc.aes === 'x' ? ['top', 'bottom'] : ['left', 'right'])"
                 :key="p" :value="p" :label="p" />
             </el-select>
@@ -145,30 +154,30 @@ const label = (sc) => {
 
           <div v-if="['x', 'y', 'colour', 'fill'].includes(sc.aes)" class="p-row">
             <label>次轴 sec.axis</label>
-            <el-switch :model-value="!!sc.secAxis" size="small" @update:model-value="toggleSec(sc)" />
+            <el-switch :model-value="!!sc.secAxis" size="small" @update:model-value="toggleSec(si)" />
           </div>
           <template v-if="sc.secAxis">
             <div class="p-row">
               <label>变换公式</label>
               <el-input :model-value="sc.secAxis.transform" size="small" class="gg-mono"
-                placeholder="~ . * 2" @update:model-value="sc.secAxis.transform = $event" />
+                placeholder="~ . * 2" @update:model-value="(v) => setSec(si, 'transform', v)" />
             </div>
             <div class="p-row">
               <label>名称</label>
               <el-input :model-value="sc.secAxis.name" size="small" clearable
-                @update:model-value="sc.secAxis.name = $event" />
+                @update:model-value="(v) => setSec(si, 'name', v)" />
             </div>
             <div class="p-row">
               <label>breaks</label>
               <ParamControl :schema="{ name: 'breaks', widget: 'text', exprOk: true }"
                 :model-value="sc.secAxis.breaks"
-                @update:model-value="sc.secAxis.breaks = $event" />
+                @update:model-value="(v) => setSec(si, 'breaks', v)" />
             </div>
             <div class="p-row">
               <label>labels</label>
               <ParamControl :schema="{ name: 'labels', widget: 'text', exprOk: true }"
                 :model-value="sc.secAxis.labels"
-                @update:model-value="sc.secAxis.labels = $event" />
+                @update:model-value="(v) => setSec(si, 'labels', v)" />
             </div>
           </template>
         </template>

@@ -82,34 +82,25 @@ const opOpts = [
 
 // layout / annotation 编辑
 function setLayout(name, v) {
-  const c = cb()
-  if (v === null || v === '' || v === undefined) delete c.layout[name]
-  else c.layout[name] = v
+  spec.setCombineField('layout', name, v)
 }
 function setAnnot(name, v) {
-  const c = cb()
-  if (v === null || v === '' || v === undefined) delete c.annotation[name]
-  else c.annotation[name] = v
+  spec.setCombineField('annotation', name, v)
 }
 
 // 标注样式（字号/加粗/颜色）单独放在 annotation.style，避免污染内容字段
 const styleOpen = ref(false)
 function styleOf() {
+  // 只读：没有样式时返回空对象，不能在这里写 spec（渲染过程中会被调用）
   const c = cb()
-  if (!c.annotation.style) c.annotation.style = {}
-  return c.annotation.style
+  return c.annotation.style || {}
 }
 function setStyle(name, v) {
-  const s = styleOf()
-  if (v === null || v === '' || v === undefined) delete s[name]
-  else s[name] = v
-  // 空对象就整体删掉，保持 spec 干净
-  if (!Object.keys(s).length) delete cb().annotation.style
+  spec.setCombineField('style', name, v)
 }
 // 「恢复默认」：一次清掉所有标注样式
 function resetStyle() {
-  const c = cb()
-  if (c.annotation.style) delete c.annotation.style
+  spec.resetCombineStyle()
 }
 
 onMounted(() => { pins.load() })
@@ -128,18 +119,20 @@ onMounted(() => { pins.load() })
     <div class="p-row">
       <label>渲染组合图</label>
       <el-switch :model-value="spec.composeActive" size="small" :disabled="!patchworkOn"
-        @update:model-value="(v) => { if (!ensurePatchwork()) return; const c = cb(); c.active = v; }" />
+        @update:model-value="(v) => { if (!ensurePatchwork()) return; spec.setCombineActive(v) }" />
     </div>
 
     <div v-for="(sl, i) in cb().slots" :key="i" class="slot-row">
       <span class="slot-no gg-mono">{{ i + 1 }}</span>
-      <el-select v-model="sl.pin" size="small" filterable style="flex:1" placeholder="选择图库条目">
+      <el-select :model-value="sl.pin" size="small" filterable style="flex:1" placeholder="选择图库条目"
+        @update:model-value="(v) => spec.setCombineSlotPin(i, v)">
         <el-option v-for="p in pins.items" :key="p.id" :value="p.id"
           :label="`${p.id} ${p.label}（${p.layers} 层）`" />
       </el-select>
       <template v-if="i < cb().slots.length - 1">
         <span class="op gg-mono">{{ (cb().slots[i + 1].op) || '+' }}</span>
-        <el-select v-model="cb().slots[i + 1].op" size="small" style="width:52px">
+        <el-select :model-value="cb().slots[i + 1].op" size="small" style="width:52px"
+          @update:model-value="(v) => spec.setCombineSlotOp(i + 1, v)">
           <el-option v-for="o in opOpts" :key="o.v" :value="o.v" :label="o.v" />
         </el-select>
       </template>

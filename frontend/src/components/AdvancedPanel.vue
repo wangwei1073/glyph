@@ -5,7 +5,7 @@ import { ElMessage } from 'element-plus'
 import { useSpecStore } from '../stores/spec'
 import { usePinStore } from '../stores/pins'
 import { buildPrep } from '../stores/data'
-import { rawRender, formatCode, exportFullScript, downloadBlob } from '../api'
+import { formatCode, exportFullScript, downloadBlob } from '../api'
 import CodeEditor from './CodeEditor.vue'
 
 const spec = useSpecStore()
@@ -118,14 +118,13 @@ async function runCode(code, successMsg = '渲染成功') {
   }
   rawRunning.value = true
   try {
-    const res = await rawRender(code, spec.spec, spec.renderOpts)
-    if (res.ok) {
-      // renderedFromCode: 标记这次图来自「原始代码模式」。
-      // 画布据此决定：即使没有图层也要显示图（否则会被当成空画布显示引导）。
-      spec.last = { ok: true, pngUrl: res.pngUrl || null, png: res.png || null, code, warnings: res.warnings || [], messages: [], error: null, elapsed: res.elapsedMs || 0, renderedFromCode: true }
+    // 走 store.runCode：设定显式代码模式意图（并作废在飞的旧渲染）、
+    // 代码图模式打开时自动带上 codePinId（按该图库条目的数据快照渲染）。
+    const res = await spec.runCode(code)
+    if (res && res.ok) {
       ElMessage.success(`${successMsg} (${res.elapsedMs}ms)`)
     } else {
-      ElMessage.error(String(res.error).slice(0, 300))
+      ElMessage.error(String((res && res.error) || '渲染失败').slice(0, 300))
     }
   } catch (e) {
     ElMessage.error(e.message)

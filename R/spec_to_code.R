@@ -36,8 +36,14 @@
   if (!length(aes)) return(NULL)
   parts <- character(0)
   for (nm in names(aes)) {
-    v <- r_aes_value(aes[[nm]])
+    raw <- aes[[nm]]
+    v <- r_aes_value(raw)
     if (is.null(v) || !nzchar(trimws(v))) next
+    # 只有真正的列名映射才转成反引号符号：表达式/常量保持原样，
+    # 否则 aes(x = "setosa") 之类的常量字符串会被误改。
+    if (!is_expr_spec(raw) && is.list(raw) && !is.null(raw$map)) {
+      v <- r_backtick(as.character(raw$map))
+    }
     parts <- c(parts, paste0(nm, " = ", v))
   }
   if (!length(parts)) return(NULL)
@@ -397,77 +403,192 @@
 }
 
 # 手动编辑 -> 可复现 R 语句（追加在数据处理段之后）
-.edits_code_lines <- function(ops, df_name) {
+.edits_code_lines <- function(ops, df_name, df = NULL) {
   lines <- character(0)
   if (!length(ops)) return(lines)
+  # 有准备后数据时按列类型生成字面量（Date/POSIXct/整数/因子新水平），与编辑引擎一致
+  protos <- if (is.null(df)) NULL else lapply(df, .template_of)
   lit <- function(v) {
     if (is.null(v) || length(v) == 0 || identical(v, "") || identical(v, "NA")) return("NA")
     if (length(v) == 1 && is.na(v)) return("NA")
     if (is.logical(v)) return(if (isTRUE(v)) "TRUE" else "FALSE")
-    if (is.numeric(v)) return(format(v, digits = 15, trim = TRUE, scientific = FALSE))
+    if (is.numeric(v)) {
+      if (is.integer(v)) return(sprintf("%dL", v))
+      return(.num_literal(v))
+    }
     r_string(as.character(v))
+  }
+  na_lit <- function(proto) {
+    if (is.null(proto)) return("NA")
+    if (is.factor(proto)) return("NA")
+    if (inherits(proto, "Date")) return("as.Date(NA)")
+    if (inherits(proto, "POSIXct")) {
+      tz <- attr(proto, "tzone")
+      tz <- if (is.null(tz) || !length(tz) || is.na(tz[1])) "" else as.character(tz[1])
+      return(sprintf("as.POSIXct(NA, tz = %s)", r_string(tz)))
+    }
+    if (is.integer(proto)) return("NA_integer_")
+    if (is.logical(proto)) return("NA")
+    if (is.character(proto)) return("NA_character_")
+    "NA_real_"
+  }
+  lit_typed <- function(v, proto, row_ins = FALSE) {
+    if (is.null(proto)) return(lit(v))
+    if (is.null(v) || length(v) == 0 || (length(v) == 1 && is.na(v))) return(na_lit(proto))
+    if (is.factor(proto)) {
+      if (!row_ins && (identical(v, "") || identical(v, "NA"))) return(na_lit(proto))
+      return(r_string(as.character(v)))
+    }
+    if (identical(v, "") || identical(v, "NA")) return(na_lit(proto))
+    val <- tryCatch(.coerce_value(v, proto), error = function(e) v)
+    if (length(val) == 1 && is.na(val)) return(na_lit(proto))
+    .fill_literal_code(val)
   }
   for (op in ops) {
     kind <- op$kind %||% ""
     if (kind == "cell" && has_val(op$col) && !is.null(op$rid)) {
-      lines <- c(lines, paste0(df_name, "$", op$col, "[", df_name, "$.gg_rid == ",
+      proto <- if (!is.null(protos)) protos[[op$col]] else NULL
+      v <- op$value
+      if (!is.null(proto) && is.factor(proto) && !is.null(v) && length(v) == 1 && !is.na(v) &&
+          !identical(v, "") && !identical(v, "NA")) {
+        ch <- as.character(v)
+        if (!ch %in% levels(proto)) {
+          col_code <- .df_col(df_name, op$col)
+          lines <- c(lines, sprintf("if (!%s %%in%% levels(%s)) levels(%s) <- c(levels(%s), %s)",
+                                    r_string(ch), col_code, col_code, col_code, r_string(ch)))
+          levels(proto) <- c(levels(proto), ch)
+          protos[[op$col]] <- proto
+        }
+      }
+      lines <- c(lines, paste0(.df_col(df_name, op$col), "[", df_name, "$.gg_rid == ",
                                format(as.numeric(op$rid), trim = TRUE), "] <- ",
-                               lit(op$value), "  # 手动编辑"))
+                               lit_typed(v, proto), "  # 手动编辑"))
     } else if (kind == "rowDel" && !is.null(op$rid)) {
       lines <- c(lines, paste0(df_name, " <- ", df_name, "[", df_name, "$.gg_rid != ",
                                format(as.numeric(op$rid), trim = TRUE), ", ]"))
     } else if (kind == "rowIns") {
       vals <- op$values %||% list()
       parts <- character(0)
+      level_lines <- character(0)
       for (col in names(vals)) {
         if (identical(col, ".gg_rid")) next
-        parts <- c(parts, paste0(col, " = ", lit(vals[[col]])))
+        proto <- if (!is.null(protos)) protos[[col]] else NULL
+        v <- vals[[col]]
+        if (!is.null(proto) && is.factor(proto)) {
+          ch <- if (is.null(v) || (length(v) == 1 && is.na(v))) NA_character_ else as.character(v)[1]
+          col_code <- .df_col(df_name, col)
+          if (!is.na(ch) && !ch %in% levels(proto)) {
+            level_lines <- c(level_lines, sprintf(
+              "if (!%s %%in%% levels(%s)) levels(%s) <- c(levels(%s), %s)",
+              r_string(ch), col_code, col_code, col_code, r_string(ch)))
+            levels(proto) <- c(levels(proto), ch)
+            protos[[col]] <- proto
+          }
+          vcode <- if (is.na(ch)) {
+            sprintf("factor(NA, levels = levels(%s)%s)", col_code,
+                    if (is.ordered(proto)) ", ordered = TRUE" else "")
+          } else {
+            sprintf("factor(%s, levels = levels(%s)%s)", r_string(ch), col_code,
+                    if (is.ordered(proto)) ", ordered = TRUE" else "")
+          }
+          parts <- c(parts, paste0(r_backtick(col), " = ", vcode))
+        } else {
+          parts <- c(parts, paste0(r_backtick(col), " = ", lit_typed(v, proto, row_ins = TRUE)))
+        }
       }
       if (!length(parts)) next  # 不能 return()：那会把前面累积的编辑语句一起丢掉
-      parts <- c(parts, paste0(".gg_rid = max(c(0, ", df_name, "$.gg_rid), na.rm = TRUE) + 1L"))
+      lines <- c(lines, level_lines)
+      parts <- c(parts, paste0(".gg_rid = max(c(0L, ", df_name, "$.gg_rid), na.rm = TRUE) + 1L"))
       lines <- c(lines, paste0(df_name, " <- rbind(", df_name, ", data.frame(",
                                paste(parts, collapse = ", "),
-                               ", stringsAsFactors = FALSE))"))
+                               ", stringsAsFactors = FALSE, check.names = FALSE))"))
     } else if (kind == "colRen" && has_val(op$from) && has_val(op$to)) {
       lines <- c(lines, paste0("names(", df_name, ")[names(", df_name, ") == ",
                                r_string(op$from), "] <- ", r_string(op$to)))
+      if (!is.null(protos) && op$from %in% names(protos)) {
+        names(protos)[names(protos) == op$from] <- op$to
+      }
     } else if (kind == "colDel" && has_val(op$col)) {
-      lines <- c(lines, paste0(df_name, "$", op$col, " <- NULL"))
+      lines <- c(lines, paste0(.df_col(df_name, op$col), " <- NULL"))
+      if (!is.null(protos)) protos[[op$col]] <- NULL
     }
   }
   lines
 }
 
-# 数据赋值行
+# 用户数据内联为 data.frame 的列代码（保留非语法列名/因子/日期/整数等类型）
+.inline_col_code <- function(x, nm) {
+  if (is.factor(x)) {
+    vals <- vapply(as.character(x), function(v) if (is.na(v)) "NA_character_" else r_string(v), character(1))
+    lv <- vapply(levels(x), r_string, character(1))
+    return(paste0(r_backtick(nm), " = factor(c(", paste(vals, collapse = ", "),
+                  "), levels = c(", paste(lv, collapse = ", "), ")",
+                  if (is.ordered(x)) ", ordered = TRUE" else "", ")"))
+  }
+  if (!length(x)) {
+    empty <- if (is.character(x)) "character(0)" else if (is.integer(x)) "integer(0)" else
+      if (is.logical(x)) "logical(0)" else if (inherits(x, "Date")) "as.Date(character(0))" else
+      if (inherits(x, "POSIXct")) "as.POSIXct(character(0))" else "numeric(0)"
+    return(paste0(r_backtick(nm), " = ", empty))
+  }
+  tz <- attr(x, "tzone")
+  tz <- if (is.null(tz) || !length(tz) || is.na(tz[1])) "" else as.character(tz[1])
+  vals <- vapply(seq_along(x), function(i) {
+    v <- x[i]
+    if (is.na(v)) {
+      if (is.character(x)) return("NA_character_")
+      if (is.integer(x)) return("NA_integer_")
+      if (is.logical(x)) return("NA")
+      if (inherits(x, "Date")) return("as.Date(NA)")
+      if (inherits(x, "POSIXct")) return(sprintf("as.POSIXct(NA, tz = %s)", r_string(tz)))
+      return("NA_real_")
+    }
+    if (inherits(x, "Date")) return(sprintf("as.Date(%s)", r_string(format(v, "%Y-%m-%d"))))
+    if (inherits(x, "POSIXct")) {
+      s <- format(v, "%Y-%m-%d %H:%M:%OS6", tz = tz)
+      return(sprintf("as.POSIXct(%s, tz = %s)", r_string(s), r_string(tz)))
+    }
+    if (is.logical(x)) return(if (isTRUE(v)) "TRUE" else "FALSE")
+    if (is.integer(x)) return(sprintf("%dL", v))
+    if (is.numeric(x)) return(.num_literal(v))
+    r_string(as.character(v))
+  }, character(1))
+  paste0(r_backtick(nm), " = c(", paste(vals, collapse = ", "), ")")
+}
+
+# 数据赋值行 + 加工代码。加工段直接由唯一的数据准备引擎（collect=TRUE）产出，
+# 因此步骤顺序、类型语义、离群值边界、填充字面量与渲染路径完全一致。
 .data_lines <- function(spec, state, df_name = "df", data_file = NULL) {
   src <- (spec$data %||% list())$source %||% list(type = "none")
   prep <- (spec$data %||% list())
   lines <- character(0)
+  raw <- NULL
   if (identical(src$type, "dataset")) {
     lines <- c(lines, paste0(df_name, " <- ", src$name))
+    raw <- tryCatch(dataset_load(src$name), error = function(e) NULL)
   } else if (identical(src$type, "user") && !is.null(data_file) && nzchar(data_file)) {
-    # 可复现包：数据随包导出为 CSV，代码直接读同目录文件
+    # 可复现包：数据随包导出为 CSV，代码直接读同目录文件（check.names=FALSE 保留原表头）
     lines <- c(lines, sprintf('%s <- read.csv("%s", stringsAsFactors = FALSE, check.names = FALSE, encoding = "UTF-8")',
                               df_name, data_file))
+    raw <- tryCatch(state$data_store$get(src_id_of(src)), error = function(e) NULL)
   } else if (identical(src$type, "user")) {
     d <- tryCatch(state$data_store$get(src_id_of(src)), error = function(e) NULL)
+    raw <- d
     inline_ok <- !is.null(d) && nrow(d) <= 30 && ncol(d) <= 6 &&
-      all(vapply(d, function(x) is.numeric(x) || is.character(x) || is.factor(x) || is.logical(x) || inherits(x, "Date"), logical(1)))
+      all(vapply(d, function(x) is.numeric(x) || is.character(x) || is.factor(x) || is.logical(x) ||
+                   inherits(x, "Date") || inherits(x, "POSIXct"), logical(1)))
     if (inline_ok) {
       # 内部锚列 .gg_rid 不内联给用户，改由下方统一的锚行语句补上
       keep_cols <- setdiff(names(d), ".gg_rid")
-      cols <- vapply(keep_cols, function(nm) {
-        x <- d[[nm]]
-        vals <- lapply(x, function(v) {
-          if (inherits(v, "Date")) paste0('as.Date("', format(v, "%Y-%m-%d"), '")')
-          else if (is.na(v)) "NA"
-          else r_literal(v)
-        })
-        paste0(nm, " = c(", paste(unlist(vals), collapse = ", "), ")")
-      }, character(1))
-      lines <- c(lines, paste0(df_name, " <- data.frame(\n  ", paste(cols, collapse = ",\n  "), "\n)"))
+      if (length(keep_cols)) {
+        cols <- vapply(keep_cols, function(nm) .inline_col_code(d[[nm]], nm), character(1))
+        lines <- c(lines, paste0(df_name, " <- data.frame(\n  ", paste(cols, collapse = ",\n  "),
+                                 ",\n  check.names = FALSE\n)"))
+      } else {
+        lines <- c(lines, paste0(df_name, " <- data.frame()"))
+      }
     } else {
-      lines <- c(lines, 'df <- read.csv("your_data.csv")  # TODO: 替换为实际数据文件路径')
+      lines <- c(lines, 'df <- read.csv("your_data.csv", check.names = FALSE)  # TODO: 替换为实际数据文件路径')
     }
   } else {
     lines <- c(lines, "df <- data.frame()  # 未选择数据")
@@ -480,96 +601,21 @@
   if (length(edits)) {
     lines <- c(lines, paste0(df_name, "$.gg_rid <- seq_len(nrow(", df_name, "))  # 编辑行锚"))
   }
-  # 数据加工提示注释
-  for (tx in prep$text %||% list()) {
-    if (isTRUE(tx$disabled) || !has_val(tx$name)) next
-    nm <- tx$name
-    op <- as.character(tx$op %||% "trim")
-    line <- switch(op,
-      trim = sprintf("%s$%s <- trimws(%s$%s)  # 去空格", df_name, nm, df_name, nm),
-      upper = sprintf("%s$%s <- toupper(%s$%s)  # 转大写", df_name, nm, df_name, nm),
-      lower = sprintf("%s$%s <- tolower(%s$%s)  # 转小写", df_name, nm, df_name, nm),
-      split = sprintf("%s <- tidyr::separate(%s, %s, into = c(%s, %s), sep = %s, extra = 'drop')  # 拆分列",
-                      df_name, df_name, deparse(nm), deparse(as.character(tx$into1 %||% paste0(nm, "_1"))),
-                      deparse(as.character(tx$into2 %||% paste0(nm, "_2"))), deparse(as.character(tx$sep %||% ","))),      replace = sprintf("%s$%s <- gsub(%s, %s, %s$%s, fixed = TRUE)  # 文本替换",
-                        df_name, nm, deparse(as.character(tx$from %||% "")),
-                        deparse(as.character(tx$to %||% "")), df_name, nm),
-      NULL)
-    if (!is.null(line)) lines <- c(lines, line)
-  }
-  for (o in prep$outliers %||% list()) {
-    if (isTRUE(o$disabled) || !has_val(o$name)) next
-    nm <- o$name; k <- as.numeric(o$k %||% if (identical(o$method, "z")) 3 else 1.5)
-    method <- as.character(o$method %||% "iqr"); action <- as.character(o$action %||% "flag")
-    bound <- if (identical(method, "z"))
-      sprintf("mean(%1$s, na.rm = TRUE) + c(-1, 1) * %2$s * sd(%1$s, na.rm = TRUE)", df_name, k)
-    else sprintf("quantile(%s, c(.25, .75), na.rm = TRUE) + c(-1, 1) * %s * IQR(%s, na.rm = TRUE)", df_name, k, df_name)
-    lines <- c(lines, sprintf("q <- %s", bound))
-    lines <- c(lines, switch(action,
-      flag = sprintf("%s$%s_outlier <- !is.na(%s$%s) & (%s$%s < q[1] | %s$%s > q[2])  # 异常值标记",
-                     df_name, nm, df_name, nm, df_name, nm, df_name, nm),
-      drop = sprintf("%s <- %s[!(%s$%s < q[1] | %s$%s > q[2]), , drop = FALSE]  # 异常值删除",
-                     df_name, df_name, df_name, nm, df_name, nm),
-      winsor = sprintf("%s$%s <- pmin(pmax(%s$%s, q[1]), q[2])  # 异常值缩尾",
-                       df_name, nm, df_name, nm)))
-  }
-  for (tt in prep$types %||% list()) {
-    if (isTRUE(tt$disabled) || !has_val(tt$name)) next
-    fn <- c(num = "as.numeric", chr = "as.character", fct = "as.factor",
-            lgl = "as.logical", date = "as.Date")[[as.character(tt$type %||% "")]]
-    if (is.null(fn)) next
-    lines <- c(lines, sprintf("%s$%s <- %s(%s$%s)  # 类型转换", df_name, tt$name, fn, df_name, tt$name))
-  }
-  m <- prep$mutate %||% list()
-  if (length(m)) {
-    for (mm in m) {
-      if (isTRUE(mm$disabled)) next
-      if (has_val(mm$name) && has_val(mm$expr)) {
-        lines <- c(lines, sprintf("%s$%s <- with(%s, %s)  # 新增列 %s", df_name, mm$name, df_name, enc2utf8(as.character(mm$expr)), mm$name))
-      }
+  # 数据加工：直接复用准备引擎生成的代码（不要在这里另写一份实现）
+  prep_df <- NULL
+  if (!is.null(raw)) {
+    had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+    old_seed <- if (had_seed) get(".Random.seed", envir = .GlobalEnv, inherits = FALSE) else NULL
+    prep_res <- tryCatch(.prep_run(raw, prep, collect = TRUE, df_name = df_name),
+                         error = function(e) NULL)
+    if (had_seed) assign(".Random.seed", old_seed, envir = .GlobalEnv)
+    else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) rm(".Random.seed", envir = .GlobalEnv)
+    if (!is.null(prep_res)) {
+      lines <- c(lines, prep_res$code)
+      prep_df <- prep_res$df
     }
   }
-  for (f in prep$fillna %||% list()) {
-    if (isTRUE(f$disabled) || !has_val(f$name)) next
-    nm <- f$name; m <- as.character(f$method %||% "constant")
-    line <- switch(m,
-      constant = sprintf("%s$%s[is.na(%s$%s)] <- %s  # 缺失填充", df_name, nm, df_name, nm,
-                         deparse(as.character(f$value %||% ""))),
-      mean = sprintf("%s$%s[is.na(%s$%s)] <- mean(%s$%s, na.rm = TRUE)  # 均值填充", df_name, nm, df_name, nm, df_name, nm),
-      median = sprintf("%s$%s[is.na(%s$%s)] <- median(%s$%s, na.rm = TRUE)  # 中位数填充", df_name, nm, df_name, nm, df_name, nm),
-      mode = sprintf("%s$%s[is.na(%s$%s)] <- names(sort(table(%s$%s), decreasing = TRUE))[1]  # 众数填充", df_name, nm, df_name, nm, df_name, nm),
-      NULL)
-    if (!is.null(line)) lines <- c(lines, line)
-  }
-  if (!isTRUE(prep$dropnaDisabled)) {
-    cols <- as.character(unlist(prep$dropnaCols %||% list()))
-    if (length(cols)) {
-      lines <- c(lines, sprintf(
-        "%s <- %s[!apply(is.na(%s[, c(%s), drop = FALSE]), 1, %s), , drop = FALSE]  # 缺失值",
-        df_name, df_name, df_name, paste(sprintf('"%s"', cols), collapse = ", "),
-        if (identical(prep$dropnaHow, "all")) "all" else "any"))
-    }
-  }
-  flt <- trimws(as.character(prep$filter %||% ""))
-  if (!isTRUE(prep$filterDisabled) && nzchar(flt)) {
-    # subset() 在数据框/ tibble 上都按列名求值，并自动丢弃条件为 NA 的行
-    # （不能用 df[<表达式>, ]：base R 的 `[` 不做数据掩码求值）
-    lines <- c(lines, sprintf("%s <- subset(%s, %s)  # 行筛选（NA 行自动剔除）", df_name, df_name, flt))
-  }
-  if (isTRUE(prep$dedupEnabled)) {
-    cols <- as.character(unlist(prep$dedupCols %||% list()))
-    if (!length(cols)) cols <- NULL
-    lines <- c(lines, if (is.null(cols))
-      sprintf("%s <- %s[!duplicated(%s), , drop = FALSE]  # 去重", df_name, df_name, df_name)
-      else sprintf("%s <- %s[!duplicated(%s[, c(%s), drop = FALSE]), , drop = FALSE]  # 去重",
-                   df_name, df_name, df_name, paste(sprintf('"%s"', cols), collapse = ", ")))
-  }
-  if (!isTRUE(prep$sampleDisabled) && !is.null(prep$sample) && is.numeric(prep$sample) && prep$sample > 0) {
-    sd <- prep$seed
-    if (!is.null(sd) && is.numeric(sd)) lines <- c(lines, sprintf("set.seed(%d)", as.integer(sd)))
-    lines <- c(lines, sprintf("%s <- %s[sample(nrow(%s), min(%d, nrow(%s))), , drop = FALSE]  # 抽样", df_name, df_name, df_name, as.integer(prep$sample), df_name))
-  }
-  if (length(edits)) lines <- c(lines, .edits_code_lines(edits, df_name))
+  if (length(edits)) lines <- c(lines, .edits_code_lines(edits, df_name, prep_df))
   lines
 }
 

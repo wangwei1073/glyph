@@ -89,9 +89,11 @@ interface ServerHandle {
   root: string;
   heartbeat?: NodeJS.Timeout;
   spawnError?: string;
+  exited?: boolean;
 }
 
 let current: ServerHandle | null = null;
+let starting: Promise<ServerHandle> | null = null;
 let output: vscode.OutputChannel;
 
 // 每 10 秒发一次心跳，告诉 R 侧「IDE 还活着」
@@ -155,7 +157,7 @@ function rscriptPath(): string {
   return process.platform === 'win32' ? 'Rscript.exe' : 'Rscript';
 }
 
-async function startServer(): Promise<ServerHandle> {
+async function doStartServer(): Promise<ServerHandle> {
   if (current) return current;
 
   const root = resolveGlyphRoot();
@@ -173,7 +175,7 @@ async function startServer(): Promise<ServerHandle> {
   // IDE 存活防护：用「心跳」而不是 PID 判断。
   // 原因：扩展宿主是 IDE 的子孙进程，PID 会变；tasklist 在不同会话下也不可靠。
   // 扩展每 10 秒 ping 一次 /api/heartbeat；IDE 被强杀后心跳停止，
-  // R 侧超过 60 秒没收到就自行退出，避免孤儿进程。
+  // R 侧超过 120 秒（--heartbeat-timeout）没收到就自行退出，避免孤儿进程。
   const proc = cp.spawn(
     rs,
     ['run.R', '--port', String(port), '--no-browser', '--heartbeat', '--heartbeat-timeout', '120'],
@@ -194,22 +196,41 @@ async function startServer(): Promise<ServerHandle> {
   });
   proc.on('exit', (code) => {
     output.appendLine(`[glyph] R 进程退出，code=${code}`);
-    if (current && current.proc === proc) current = null;
+    handle.exited = true;
+    stopHeartbeat(handle);
+    if (current === handle) current = null;
   });
 
   current = handle;
 
-  const ok = await waitForServer(port, 60000, () => !!handle.spawnError);
+  const ok = await waitForServer(port, 60000, () => !!handle.spawnError || handle.exited === true);
   if (!ok) {
     stopServer();
     if (handle.spawnError) {
       throw new Error(`R 进程启动失败：${handle.spawnError}（检查 glyph.rscriptPath 配置）`);
+    }
+    if (handle.exited) {
+      throw new Error(`R 进程在就绪前退出（或启动被取消），详见输出面板「Glyph」。`);
     }
     throw new Error(`服务在 60 秒内未就绪，详见输出面板「Glyph」。`);
   }
   startHeartbeat(handle);
   output.appendLine(`[glyph] 服务就绪：${handle.url}`);
   return handle;
+}
+
+// 并发 glyph.open（双击、URI + 命令同时到达）共用同一次启动：promise 在任何 await 之前就缓存，
+// 失败后清空，下一次打开可重试。current 仍由 doStartServer 在 spawn 后设置。
+async function startServer(): Promise<ServerHandle> {
+  if (current) return current;
+  if (starting) return starting;
+  const p = doStartServer();
+  starting = p;
+  try {
+    return await p;
+  } finally {
+    if (starting === p) starting = null;
+  }
 }
 
 // ---------- 命令实现 ----------

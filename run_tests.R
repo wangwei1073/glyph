@@ -45,16 +45,30 @@ if (list_only) {
   quit(status = 0)
 }
 
-results <- list()   # list(file, status, secs)；status=0L 通过 / NA 表示 SKIP
+# results: list(file, status, secs, skip_count, skip_lines)
+#   status=0L 通过 / NA 表示整个文件被跳过；skip_count 统计输出里的 [SKIP] 标记，
+#   有些测试缺少可选包时会打印 [SKIP] 但以 0 退出，不能静默混进“通过”。
+results <- list()
 t_all <- Sys.time()
 
 run_one <- function(cmd, f) {
   cat(sprintf("───── %s\n", f))
   t0 <- Sys.time()
-  status <- suppressWarnings(system2(cmd, shQuote(f)))
+  out <- suppressWarnings(tryCatch(
+    system2(cmd, shQuote(f), stdout = TRUE, stderr = TRUE),
+    error = function(e) structure(conditionMessage(e), status = 1L)
+  ))
+  status <- attr(out, "status")
+  if (is.null(status) || !length(status)) status <- 0L
+  if (length(out)) cat(paste0(out, collapse = "\n"), "\n", sep = "")
+  skip_lines <- if (length(out)) out[grepl("\\[SKIP\\]", out, useBytes = TRUE)] else character(0)
   dt <- as.numeric(difftime(Sys.time(), t0, units = "secs"))
+  status <- as.integer(status)
   if (is.na(status)) status <- 1L
-  results[[length(results) + 1L]] <<- list(file = f, status = status, secs = dt)
+  results[[length(results) + 1L]] <<- list(
+    file = f, status = status, secs = dt,
+    skip_count = length(skip_lines), skip_lines = skip_lines
+  )
   cat(sprintf("  → %s (%.1fs)\n\n",
               if (identical(status, 0L)) "PASS" else sprintf("FAIL (exit %d)", status), dt))
 }
@@ -65,7 +79,10 @@ for (f in r_tests) run_one(rspec, f)
 for (f in mjs_tests) {
   if (node_ok) run_one(node_path, f) else {
     cat(sprintf("───── %s\n  → SKIP（未找到 node）\n\n", f))
-    results[[length(results) + 1L]] <<- list(file = f, status = NA, secs = NA)
+    results[[length(results) + 1L]] <<- list(
+      file = f, status = NA, secs = NA,
+      skip_count = 1L, skip_lines = "未找到 node"
+    )
   }
 }
 
@@ -73,12 +90,35 @@ for (f in mjs_tests) {
 npass <- sum(vapply(results, function(r) identical(r$status, 0L), TRUE))
 nskip <- sum(vapply(results, function(r) is.na(r$status), TRUE))
 nfail <- length(results) - npass - nskip
+skip_counts <- vapply(results, function(r) {
+  sc <- r$skip_count
+  if (is.null(sc) || is.na(sc)) 0L else as.integer(sc)
+}, integer(1))
+nskip_markers <- sum(skip_counts)
 elapsed <- as.numeric(difftime(Sys.time(), t_all, units = "secs"))
 
 cat("════════════════════════════════════════\n")
 if (nfail) for (r in results) if (!identical(r$status, 0L) && !is.na(r$status))
   cat(sprintf("  失败: %s\n", r$file))
 if (nskip) for (r in results) if (is.na(r$status)) cat(sprintf("  跳过: %s\n", r$file))
+if (nskip_markers > 0) {
+  for (i in seq_along(results)) {
+    if (skip_counts[[i]] > 0L) {
+      cat(sprintf("  注意: %s 有 %d 处 [SKIP] 标记（退出码 %s）\n",
+                  results[[i]]$file, skip_counts[[i]],
+                  if (is.na(results[[i]]$status)) "NA" else as.character(results[[i]]$status)))
+      shown <- head(results[[i]]$skip_lines, 5L)
+      for (ln in shown) cat(sprintf("        %s\n", trimws(ln)))
+    }
+  }
+}
 cat(sprintf("总计: %d 通过 / %d 失败 / %d 跳过，耗时 %.0fs\n",
             npass, nfail, nskip, elapsed))
-quit(status = if (nfail > 0) 1 else 0)
+if (nskip_markers > 0) {
+  cat(sprintf("警告: 共检测到 %d 处 [SKIP] 标记（缺可选包或运行环境依赖）\n",
+              nskip_markers))
+}
+fail_on_skip <- tolower(trimws(Sys.getenv("GLYPH_TESTS_FAIL_ON_SKIP", ""))) %in%
+  c("1", "true", "yes", "on")
+if (fail_on_skip && nskip_markers > 0) cat("GLYPH_TESTS_FAIL_ON_SKIP 已启用：存在跳过的用例，判为失败\n")
+quit(status = if (nfail > 0 || (fail_on_skip && nskip_markers > 0)) 1 else 0)

@@ -248,18 +248,31 @@
     stop("泊松回归需要非负整数计数型因变量")
   }
 
-  # 分类自变量转因子（保持可复现：代码里也用 factor()）
+  # 分类自变量转因子：保留因子原有水平顺序（自定义参照水平），字符型按字母序；
+  # 生成代码会显式写出同样的 levels=，保证 app 与代码一致。
   d2 <- d
   factor_vars <- character(0)
+  factor_levels <- list()
   for (v in xs) {
     col <- d2[[v]]
     if (!.stats_is_numeric(col)) {
-      d2[[v]] <- factor(as.character(col))
+      if (is.factor(col)) {
+        lev <- levels(droplevels(col))
+        d2[[v]] <- factor(col, levels = lev)
+      } else {
+        d2[[v]] <- factor(col)
+        lev <- levels(d2[[v]])
+      }
       factor_vars <- c(factor_vars, v)
+      factor_levels[[v]] <- lev
     }
   }
+  outcome_levels <- NULL
   if (identical(method, "logistic") && !.stats_is_numeric(yv)) {
-    d2[[y]] <- factor(as.character(d2[[y]]))
+    # 不要把 Yes/No 按字母重排：R 的 binomial 以第一水平为参照、第二水平为事件
+    lev_y <- if (is.factor(yv)) levels(droplevels(yv)) else levels(factor(yv))
+    d2[[y]] <- factor(d2[[y]], levels = lev_y)
+    outcome_levels <- lev_y
   }
 
   # 去掉缺失
@@ -283,8 +296,15 @@
   if (is.null(coefs)) stop("模型没有可用的系数（可能全为缺失）")
   fit_stats <- .stats_fit_stats(fit)
   notes <- .stats_diagnostics(fit, d2, y, xs)
+  if (identical(method, "logistic")) {
+    ref_level <- if (length(outcome_levels)) outcome_levels[1] else "0"
+    ev_level <- if (length(outcome_levels)) outcome_levels[2] else "1"
+    notes <- c(notes, sprintf("逻辑回归结局事件水平为「%s」（参照水平「%s」）",
+                              ev_level, ref_level))
+  }
 
-  code <- .stats_reg_code(method, y, xs, factor_vars)
+  code <- .stats_reg_code(method, y, xs, factor_vars, factor_levels = factor_levels,
+                          outcome_levels = outcome_levels)
 
   list(
     ok = TRUE,
@@ -297,18 +317,40 @@
     n = nrow(d2),
     vars = as.list(c(y, xs)),
     factorVars = as.list(factor_vars),
+    factorLevels = lapply(factor_levels, as.list),
+    outcomeLevels = as.list(outcome_levels %||% character(0)),
+    referenceLevel = if (identical(method, "logistic"))
+      (if (length(outcome_levels)) outcome_levels[1] else "0") else NA_character_,
+    eventLevel = if (identical(method, "logistic"))
+      (if (length(outcome_levels)) outcome_levels[2] else "1") else NA_character_,
     code = paste(code, collapse = "\n")
   )
 }
 
 ## ---- 可复现代码 -------------------------------------------------------------
-.stats_reg_code <- function(method, y, xs, factor_vars) {
+.stats_reg_code <- function(method, y, xs, factor_vars, factor_levels = list(),
+                            outcome_levels = NULL) {
   lines <- character(0)
+  level_literal <- function(lev) {
+    paste(vapply(lev, r_string, character(1)), collapse = ", ")
+  }
   if (length(factor_vars)) {
-    lines <- c(lines, sprintf("# 分类自变量转为因子：%s", paste(factor_vars, collapse = ", ")))
+    lines <- c(lines, sprintf("# 分类自变量转为因子（保持水平顺序）：%s",
+                              paste(factor_vars, collapse = ", ")))
     for (v in factor_vars) {
-      lines <- c(lines, sprintf("df$%s <- factor(df$%s)", v, v))
+      lev <- factor_levels[[v]]
+      if (!is.null(lev) && length(lev)) {
+        lines <- c(lines, sprintf("df$%s <- factor(df$%s, levels = c(%s))",
+                                  v, v, level_literal(lev)))
+      } else {
+        lines <- c(lines, sprintf("df$%s <- factor(df$%s)", v, v))
+      }
     }
+  }
+  if (identical(method, "logistic") && !is.null(outcome_levels) && length(outcome_levels)) {
+    lines <- c(lines, "# 二分类结局保留水平顺序（第二水平为事件）",
+               sprintf("df$%s <- factor(df$%s, levels = c(%s))",
+                       y, y, level_literal(outcome_levels)))
   }
   rhs <- paste(xs, collapse = " + ")
   if (identical(method, "lm")) {

@@ -58,7 +58,8 @@ function setArg(name, v) {
   const args = { ...spec.spec.theme.args }
   if (v === null || v === '' || v === undefined) delete args[name]
   else args[name] = v
-  spec.setTheme({ args })
+  // 连续调数字/选颜色合并为一步撤销
+  spec.setTheme({ args }, `args:${name}`)
 }
 
 // ---- 元素 ----
@@ -99,11 +100,12 @@ function argLabel(p) {
 function hasAltName(e) {  const l = (e.label || '').trim()
   return !!l && l !== e.name
 }
-function setElement(name, val) {
+// key 为 null：离散动作（切换类型 / blank）各自成步；传 key：连续编辑合并
+function setElement(name, val, key = null) {
   const els = { ...spec.spec.theme.elements }
   if (val === null) delete els[name]
   else els[name] = val
-  spec.setTheme({ elements: els })
+  spec.setTheme({ elements: els }, key === null ? '' : `element:${name}:${key}`)
 }
 function isBlank(name) {
   const el = elementState(name)
@@ -134,20 +136,20 @@ function setProp(name, prop, v) {
   const props = { ...(el.props || {}) }
   if (v === null || v === '' || v === undefined) delete props[prop]
   else props[prop] = v
-  if (Object.keys(props).length) setElement(name, { type: elType(name), props })
-  else setElement(name, null)
+  if (Object.keys(props).length) setElement(name, { type: elType(name), props }, `prop:${prop}`)
+  else setElement(name, null, `prop:${prop}`)
 }
 
 // value 型元素编辑
 function setRawValue(name, v) {
-  setElement(name, v === null ? null : v)
+  setElement(name, v === null ? null : v, 'value')
 }
 function setMargins(name, key, v) {
   const cur = elementState(name) || { margins: {} }
   const m = { ...(cur.margins || {}) }
   if (v === null || v === undefined) delete m[key]
   else m[key] = v
-  setElement(name, Object.keys(m).length ? { margins: m } : null)
+  setElement(name, Object.keys(m).length ? { margins: m } : null, `margin:${key}`)
 }
 const marginKeys = [['t', '上'], ['r', '右'], ['b', '下'], ['l', '左']]
 </script>

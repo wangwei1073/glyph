@@ -1,4 +1,4 @@
-﻿# 修复记录（对应 [REVIEW.md](REVIEW.md)）
+# 修复记录（对应 [REVIEW.md](REVIEW.md)）
 
 按批次修复，每批改完都跑回归。所有结论均可用脚本复现：
 
@@ -258,14 +258,14 @@ Rscript tests/review_findings.R     # 走查证据脚本，逐条对照修复状
 - 修复：预览弹层未 append-to-body，左栏收起时弹层被隐藏（宽度 0）## 仍未处理（有意留下）
 
 1. **httpuv 单线程**：已用前端串行化 + 长超时缓解，但重渲染期间取图仍会排队；彻底解决需要异步任务队列或子进程渲染。
-2. **`state$raw_data` 全局**：原始代码模式的 df 仍挂在全局，多标签页并发时可能互相覆盖。
+2. **`state$raw_data` 全局**：~~原始代码模式的 df 仍挂在全局，多标签页并发时可能互相覆盖。~~（2026-12-18 已修：`/api/rawrender` 改用显式 `data_df` 参数，不再写共享 `state$raw_data`；图库内部仅在单请求内使用）
 3. **预览图仍走「渲染 + 二次取图」**：极端时序下（渲染中立刻再渲染）可能取到上一张图。
-4. **`Rplots.pdf` / `rt2.json`**：仓库里的历史产物，已在 `.gitignore` 中忽略，但文件仍在，可自行删除。
+4. **`Rplots.pdf` / `rt2.json`**：~~仓库里的历史产物，已在 `.gitignore` 中忽略，但文件仍在，可自行删除。~~（2026-12-18 已修：`ggspec_export_check` / `.ggspec_theme_args` 套 dummy device，根目录 `Rplots.pdf` 已删且不再再生）
 5. **`exprInsert` 的全局焦点元素**未在弹窗关闭时清理（影响很小）。
 
 ## 批次 27 — 全项目冗余代码复审（2026-12-03）
 
-复审方式：	ools/find_dead_r.R（R→AST 全仓库引用扫描）+ 自写前端 AST 近似扫描（未用导入/导出、store 成员、CSS 类使用）+ 人工逐条确认，改完跑全量回归与无头浏览器冒烟。
+复审方式：`tools/find_dead_r.R`（R→AST 全仓库引用扫描）+ 自写前端 AST 近似扫描（未用导入/导出、store 成员、CSS 类使用）+ 人工逐条确认，改完跑全量回归与无头浏览器冒烟。
 
 ### R 后端
 
@@ -273,8 +273,8 @@ Rscript tests/review_findings.R     # 走查证据脚本，逐条对照修复状
 |---|---|
 | 死函数 | 删除 `.ggspec_is_discrete_x()`（sig.R，body 读取一个从未设置的 `attr(spec,"state")`，属废弃设计） |
 | 死路由 | 删除无人调用的 `GET /api/extensions`、`GET /api/db/connections`、`GET /api/workspace`；删除前端删掉调用方后成为死接口的 `POST /api/packages/check` |
-| 只写字段 | `STATE`、`state`（bind_workspace 里赋值但全仓库无读取） |
-| 重复块合并 | `pkg_ver()` 在 bundle.R 里两处定义 → 一个 `.pkg_ver(p, absent)`；`DataStore` 与 `.info_wrap` 重复构记录 → 复用；`/api/table1/build` 与 `/export` 的 9 行构表参数 → `.table1_from_body()`；代码图缩略图三处（save-code / open / thumb）→ `.pin_render_thumb()` + `.pin_load_data()` |
+| 只写字段 | `STATE$version`、`state$pin_file`（bind_workspace 里赋值但全仓库无读取） |
+| 重复块合并 | `pkg_ver()` 在 bundle.R 里两处定义 → 一个 `.pkg_ver(p, absent)`；`DataStore$info` 与 `.info_wrap` 重复构记录 → 复用；`/api/table1/build` 与 `/export` 的 9 行构表参数 → `.table1_from_body()`；代码图缩略图三处（save-code / open / thumb）→ `.pin_render_thumb()` + `.pin_load_data()` |
 | 冗余写法 | `.request_guard(req, state=NULL)` 去掉永不生效的默认值；`max(vals) %||% 0L` 去掉死分支；`/api/code/push` 的裸 `cat(file=stderr())` 改 `glog()` |
 | 陈述性注释 | 删除 dataio.R 里「旧实现已删除」这类墓碑注释 |
 
@@ -304,3 +304,45 @@ Rscript tests/review_findings.R     # 走查证据脚本，逐条对照修复状
 | `Rscript tools/find_dead_r.R` | 零引用函数 0 个 |
 | `node tools/find_dead_js.mjs` | 未用组件 0、未用导出 0 |
 | 无头 Edge 冒烟（1600×1000） | 主界面 / 导入弹窗（含类型徽标）/ 图库 / 高级代码编辑器 / 统计抽屉均正常，console 无错误 |
+
+## 批次 28 — 按 2026-12-18 审查报告逐项修复（2026-12-18）
+
+对照 [docs/history/REVIEW_2026-12-18.md](docs/history/REVIEW_2026-12-18.md)（13 项 P1 + 45 项 P2）逐项修复；同时修复了上批在本文件批次 27 中被 PowerShell 转义吞掉的 3 处文字。新增回归：
+`tests/test_review_data.R`（136）、`tests/test_review_stats.R`（115）、`tests/test_review_api.R`（52）、`tests/test_contract.R`（68）、`tests/test_contract_real.R`；其余测试随行为变更更新断言。
+
+### P1
+
+| 编号 | 修复 |
+|---|---|
+| P1-1 | 非语法列名全链路转义：`R/utils.R` 新增 `r_backtick()` / `.df_col()` / `.num_literal()`；aes 列映射、内联 `data.frame`、加工/编辑代码一律反引号或 `df[["col"]]`；导入向导 CSV `blood pressure,outcome y` 现在可渲染、可执行 |
+| P1-2 | `.data_lines()` 不再手抄第二套代码：数据加工段直接复用 `.prep_run(collect=TRUE, df_name=)` 的唯一生成器，因此步骤顺序/类型/字面量/异常值边界与实际引擎一致；`.data_lines` 的 inline data.frame 支持类型化（factor 水平 / Date / POSIXct / integer）；fillna 引擎改为按列类型安全赋值（numeric/logical/factor/Date/POSIXct，非法值明确报错） |
+| P1-3 | 配对 t：按原始行序逐位置配对、不完整对整对删除、组大小不等明确报错；`paired=TRUE`、`d_z=mean(diff)/sd(diff)`、只查差值正态、`n=2k`、组标签 n=k；生成代码保留完整对并 `paired=TRUE`；`stats_paired_df` 同口径 |
+| P1-4 | logistic 保留因子结局/自变量的原始水平顺序，生成代码显式 `factor(..., levels=c(...))`，返回 `outcomeLevels`/`eventLevel`/`referenceLevel` 并在 notes 明示事件水平 |
+| P1-5 | Table 1 不再把数值整数评分强制转 factor；gtsummary 按变量显式传 `type`（数值=continuous），base 引擎同口径；评分 1–5 的 mean(SD) 不再变成 n(%) |
+| P1-6 | `/api/data/delete` 只接受存在且 `^u[0-9]+$` 的 id（400/404）；`DataStore$remove` 再做 id + 归属 + normalizePath 包含校验，不再可 unlink 任意 `.rds` |
+| P1-7 | DSH 插件 token 改为 fail-closed：`generateClientBundle` 写失败时记录 `lastError`/`needsReload`，**不启动无鉴权控制服务/R 进程**；非 OPTIONS 请求也校验 Origin，POST 强制 `application/json`，body 2MB 上限；新增 `stopControlServer/dispose/getStatus`，ctx cleanup 关闭 server |
+| P1-8 | `/api/pins/open` 返回保存的 `data`（source/prep）与 `hasSnapshot`；`/api/rawrender` 接受 `pinId` 用保存 RDS 作 df，不再被当前 spec 覆盖；前端新增 `codePinId`/`codeSource`/`renderMode` 显式状态，打开代码图/运行/自适应重渲染走同一 store action；快照缺失时回退 spec |
+| P1-9 | 代码图模式改由显式 `renderMode` 状态驱动；`reset()/loadProject()/restoreDraft()` 清空 `last`、`codeSource`、`codePinId`、bump `renderToken`；载入 spec 项目/清空画布不再用旧代码重绘；`saveProject` 依据 `renderMode` 保存 |
+| P1-10 | 撤销/重做：store 记录所有修改，`setLayerAes/setLayerParam/setSigMark/setTheme/setCoord/setFacet/setSource` 自动记录并按字段 ~900ms 合并；新增 `recordEdit` / `beginHistoryGroup` / `endHistoryGroup` 与逐组件 setter；各面板不再裸写 `spec.spec.*`；`reset({keepHistory:true})` 支持清空画布可撤销 |
+| P1-11 | 删除当前用户数据集：`data.load()` 当前源消失时清 `srcKey`/columns/preview 并同步清 spec source；`data.remove` 若为当前/被引用源则先设 spec source=none 清状态再重载 |
+| P1-12 | 接入生产出口 `POST /api/contract`（`{title,files,code,spec,...}` → `{ok,result,issues}`）；契约测试改名 `test_contract.R` / `test_contract_real.R` 并由 `run_tests.R` 发现；`emit-contract-json.R` 改为手动诊断、默认写 tempdir 且先 validate |
+| P1-13 | 所有写 `last` 的入口收拢到 store（`renderNow/runCode/loadCodePin/backToSpec`）；`runCode` 等先 `renderToken++` 作废在飞请求；queued 渲染重新读取最新意图；旧响应按 token 丢弃；`runCode` 失败恢复原意图 |
+
+### P2 对应
+
+- **数据/代码生成**：P2-1 collect 离群值 drop 取反/精度丢 → 改 `.prep_run` 真引擎生成，`%.17g` 边界；P2-2 0 行 frame 新行类型通过 `x[NA_integer_]` 原型保留 numeric/Date/factor；P2-6 import prune/commit 删临时文件 + `import_cancel`；P2-7 无种子抽样统一默认 `seed=1L` 且引擎/展示代码同结果；P2-9 collect 非 logical filter 写 error step；P2-8 `/api/rawrender` 改为显式 `data_df` 参数、不再写共享 `state$raw_data`（图库内部仍是 route 内同步）；P2-5 `ggspec_export_check` 与 `.ggspec_theme_args` 套 dummy device，不再产生 `Rplots.pdf`（包括 313/337 处 `par()` 默认值）。
+- **统计**：P2-10 Cramér's V 用未校正 χ²；P2-11 小期望自动 2×2 Fisher / r×c 固定种子 Monte Carlo 并返回 `pMethod` 等；P2-12 两两比较 Holm 并在 notes 说明；P2-13 显著性标注先按原序预计算每条 y，共用 y 上限；P2-14 Table1 分组时先分析集剔除 `by` 缺失，n 为分析数；P2-15 标量安全（Fisher r×c estimate=NA、Spearman df=NA）、suggest 增加 chisq.test/paired；P2-17 后端 `y==group`/`x==y` 报错。
+- **前端**：P2-16 Stats 结果与列选择随 source/prep 清理、Reg/T1 激活时响应 prep 变化（带请求 token）；P2-17 前端 Y/group 候选互斥+校验；P2-18 换源先 `spec.setSource` 再 refresh + source 变更清旧列绑定 prep；P2-19 prep 失败回退 raw 不再 prune 派生列映射；P2-20 代码图模式禁用交互预览并说明原因；P2-21 拖拽/多 sheet 上传后设置 spec source；P2-22 compose-only 可 dirty/自动存/恢复草稿；P2-23 CodeEditor 同步 unmount guard、watcher 停止、await 后检查 host；P2-24 待恢复草稿独立保存（`DRAFT_OFFER_KEY`/`holdDraft`），新编辑不再覆盖/清空；P2-25 remoteDb 与预览弹窗请求序号 + 过期结果丢弃 + SQL 编辑使 preview 失效；P2-26 `labelFor` 无对应 pair 时不再用 omnibus p；P2-27 Canvas resize 监听/观察器同步注册 + alive 检查；P2-28 prepCount 计 fillna；P2-38 主题默认测试改为 import 产品导出的 `buildDefaultTheme`/`mergeThemeDefaults`。
+- **契约内部**：P2-29 严格标量/类型校验，validate 永不 throw、conforming 稳定 bool，figures 必为字符串数组、rows/tables/group span 等；P2-30/31/32 `geoms` 等数组字段恒数组、`.gg_spec_table` 遍历全部可见层/组合/颜色 fill 等多通道、`[[ ]]` 精确取值、user source 用 id、NA/空 title/files 过滤；P2-33 snap/snap_hash 文档对齐（可选 pass-through、nullable）；P2-34 emit 脚本写 tempdir+验证+空 extras `{}`；P2-35 删 `.gg_num`。
+- **CI/测试/插件/工具/文档**：P2-36 CI 补 RSQLite/DBI/writexl/flextable/officer/zip/stringi/ggsignif/tidyr，`run_tests.R` 统计 `[SKIP]`，CI 设 `GLYPH_TESTS_FAIL_ON_SKIP=1`；P2-37 CI 加 `npm ci` + `npm run build`；P2-39 positron 并发 open 缓存 in-flight promise、exit 清心跳；P2-40 `test_host.mjs` 有 watchdog、显式退出码、总能清理/关闭控制 server；P2-41 verify-core 失败 exit 1、POSIX 进程组清理、带 heartbeat/timeout；P2-42 make_geom_thumbs 先渲染 temp 只发布成功 PNG、fail>0 exit 1、占位需 `--placeholders`；P2-43 make_release 默认拒 dirty（显式 `--allow-dirty`）、校验 dist 新鲜/资源存在/扫 staging 无用户数据/无 token；P2-44 POSITRON_PLAN 标历史、README/docs 要求一致（≥4.2 推荐4.6+）、plugin troubleshooting curl 带 token；P2-45 本文件批次 27 三处转义损坏修复。
+
+### 验证（本批）
+
+| 检查 | 结果 |
+|---|---|
+| `GLYPH_TESTS_FAIL_ON_SKIP=1 Rscript run_tests.R` | 31 通过 / 0 失败 / 0 跳过 |
+| `npm run build` | 通过 |
+| `node tools/test_host.mjs` / `--negative` | PASS（鉴权/Origin/Content-Type/只读 fail-closed/清理端口） |
+| `node positron-ext/verify-core.js` | PASS；失败路径 exit 1 |
+| 无头 Edge 冒烟（1600×1000） | 页面加载、加载 mpg→加 point 层渲染成功、改参后 undo 保留图层且参数回退、`loadCodePin` 后 `reset()` 回到 spec 模式；console 0 error |
+| 元数据自省是否再生 `Rplots.pdf` | 修复后 false |

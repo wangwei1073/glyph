@@ -110,5 +110,34 @@ ok("PLOS：PNG 格式警告 + 建议 PDF",
    has_issue(r, "format", "warn") &&
      identical(r$issues[[which(vapply(r$issues, function(i) i$id == "format", TRUE))[1]]]$fix$value, "pdf"))
 
+# 12) P2-5 代码图检查：求值期 print(p) 不得留下 Rplots.pdf / 泄漏图形设备
+# 先关掉 setup 阶段 ggspec_build_meta() 可能打开的默认设备，保证本节从「无设备」开始
+if (as.integer(grDevices::dev.cur()) != 1L) try(grDevices::dev.off(), silent = TRUE)
+old_wd <- getwd()
+tmp_wd <- tempfile("ggcheck-wd-")
+dir.create(tmp_wd)
+tryCatch({
+  setwd(tmp_wd)
+  dev_before <- grDevices::dev.cur()
+  code_plot <- paste("p <- ggplot2::ggplot(mpg, ggplot2::aes(class, hwy)) + ggplot2::geom_boxplot()",
+                     "print(p)", sep = "\n")
+  r <- ggspec_export_check(list(data = list(source = list(type = "none")), layers = list()),
+                           META, STATE, 1600, 1000, 300, "png", code = code_plot)
+  ok("代码图检查：含 print(p) 仍通过", isTRUE(r$ok))
+  ok("代码图检查：不在工作目录留下 Rplots.pdf",
+     !file.exists(file.path(tmp_wd, "Rplots.pdf")))
+  ok("代码图检查：图形设备未泄漏", identical(grDevices::dev.cur(), dev_before))
+  code_bad <- paste(code_plot, "stop('boom')", sep = "\n")
+  r2 <- ggspec_export_check(list(data = list(source = list(type = "none")), layers = list()),
+                            META, STATE, 1600, 1000, 300, "png", code = code_bad)
+  ok("代码图检查：代码报错返回 fail 而非抛错", identical(r2$ok, FALSE))
+  ok("代码图检查：报错路径也不留下 Rplots.pdf",
+     !file.exists(file.path(tmp_wd, "Rplots.pdf")))
+  ok("代码图检查：报错路径也不泄漏设备", identical(grDevices::dev.cur(), dev_before))
+}, finally = {
+  setwd(old_wd)
+  unlink(tmp_wd, recursive = TRUE)
+})
+
 cat(sprintf("\n===== 导出检查测试: %d 通过 / %d 失败 =====\n", pass, fail))
 quit(status = if (fail > 0) 1 else 0)

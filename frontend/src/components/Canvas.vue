@@ -52,6 +52,14 @@ const cvdStyle = computed(() => {
 // 代码图没有图层，按 spec 走会导出一张空白图（而且不报错）。
 const activeCode = computed(() =>
   (spec.last && spec.last.renderedFromCode) ? (spec.last.code || '') : '')
+// 代码图模式：/api/plotly 只接受 spec，无法渲染原始代码 → 交互预览在代码图下禁用。
+// （意图 renderMode 或 last 的来源标记任一为代码都算，避免切换瞬间误用旧 spec）
+const codeMode = computed(() =>
+  spec.renderMode === 'code' || !!(spec.last && spec.last.renderedFromCode))
+const plotlyHint = computed(() => {
+  if (codeMode.value) return '代码图模式不支持交互预览：先点画布顶栏「返回我的图」，按当前图层设置出图后再用'
+  return plotlyOn.value ? '生成可缩放、可悬停的交互图' : 'plotly 扩展已在「高级 → 扩展管理」中关闭'
+})
 // 扩展是否启用（关闭后隐藏/禁用对应入口，避免点了才报错）
 const plotlyOn = computed(() => !!(meta.ext && meta.ext.plotly))
 // 底栏状态：优先表达画布自身状态（空画布 / 拼图），其次数据上下文与耗时
@@ -239,19 +247,13 @@ const pendingFormat = ref('png')
 // 期刊模板（可选）：选中后检查按模板的栏宽/字号/字体/格式判定
 const journals = ref([])
 const journalId = ref(localStorage.getItem('ggplotgui-journal') || '')
-onMounted(async () => {
-  try {
-    const r = await getJournalTemplates()
-    journals.value = r.templates || []
-  } catch { /* 模板不可用不影响导出 */ }
-
-  // 自适应画布：首次挂载后按容器实际尺寸定一次画幅
-  await nextTick()
-  applyFitSize()
-
+let canvasAlive = true
+onMounted(() => {
+  // 监听必须同步注册（不能等 await 之后）：否则在等待期间卸载会泄漏 window/ResizeObserver。
   // 用 ResizeObserver 监听画布容器本身：
   // 窗口缩放、拖动左右面板、折叠侧栏都会改变容器尺寸，而只有前者会触发 window.resize。
   // 只监听 window.resize 会导致「拖面板后画布不对齐、且不重新渲染」。
+  window.addEventListener('resize', onWinResize)
   if (typeof ResizeObserver !== 'undefined' && canvasWrapEl.value) {
     ro = new ResizeObserver(() => {
       if (!fitToCanvas.value) return
@@ -260,7 +262,19 @@ onMounted(async () => {
     })
     ro.observe(canvasWrapEl.value)
   }
-  window.addEventListener('resize', onWinResize)
+  // 期刊模板 / 首次自适应尺寸是异步的：每一步之后检查存活，卸载后不再碰组件状态
+  ;(async () => {
+    try {
+      const r = await getJournalTemplates()
+      if (!canvasAlive) return
+      journals.value = (r && r.templates) || []
+    } catch { /* 模板不可用不影响导出 */ }
+    if (!canvasAlive) return
+    // 自适应画布：首次挂载后按容器实际尺寸定一次画幅
+    await nextTick()
+    if (!canvasAlive) return
+    applyFitSize()
+  })()
 })
 
 // 窗口/面板宽度变化 → 重新按容器尺寸渲染（防抖，避免拖动时反复请求）
@@ -272,6 +286,7 @@ function onWinResize() {
 }
 
 onBeforeUnmount(() => {
+  canvasAlive = false
   window.removeEventListener('resize', onWinResize)
   if (ro) { ro.disconnect(); ro = null }
   clearTimeout(resizeTimer)
@@ -460,6 +475,10 @@ function addFirstLayer() {
 }
 
 async function showPlotly() {
+  if (codeMode.value) {
+    ElMessage.warning('代码图模式暂不支持交互预览：请先点画布顶栏「返回我的图」')
+    return
+  }
   if (!plotlyOn.value) {
     ElMessage.warning('plotly 扩展已在「高级 → 扩展管理」中关闭')
     return
@@ -753,10 +772,12 @@ async function purgePlotly() {
         <span class="ft-label">存入图库</span>
       </el-button>
     </el-tooltip>
-    <el-tooltip :content="plotlyOn ? '生成可缩放、可悬停的交互图' : 'plotly 扩展已在「高级 → 扩展管理」中关闭'">
-      <el-button size="small" text :disabled="!spec.hasPlot || !plotlyOn" @click="showPlotly">
-        <el-icon class="el-icon--left"><DataLine /></el-icon><span class="ft-label">交互预览</span>
-      </el-button>
+    <el-tooltip :content="plotlyHint">
+      <span>
+        <el-button size="small" text :disabled="!spec.hasPlot || !plotlyOn || codeMode" @click="showPlotly">
+          <el-icon class="el-icon--left"><DataLine /></el-icon><span class="ft-label">交互预览</span>
+        </el-button>
+      </span>
     </el-tooltip>
 
     <!-- 色觉/灰度模拟：只改画布预览，导出文件不受影响 -->

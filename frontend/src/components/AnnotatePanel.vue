@@ -38,20 +38,16 @@ const annotateParams = [
 const constParams = annotateParams
 
 function addAnnotate() {
-  spec.pushHistory()
-  spec.spec.annotations.push({ kind: 'annotate', geom: 'text', params: { x: 0, y: 0 } })
+  spec.addAnnotation({ kind: 'annotate', geom: 'text', params: { x: 0, y: 0 } })
 }
 function addFn(name) {
-  spec.pushHistory()
-  spec.spec.annotations.push({ kind: 'fn', name, params: {} })
+  spec.addAnnotation({ kind: 'fn', name, params: {} })
 }
 function remove(i) {
-  spec.pushHistory()
-  spec.spec.annotations.splice(i, 1)
+  spec.removeAnnotation(i)
 }
-function setParam(a, name, v) {
-  if (v === null) delete a.params[name]
-  else a.params[name] = v
+function setParam(i, name, v) {
+  spec.setAnnotationParam(i, name, v)
 }
 </script>
 
@@ -81,7 +77,8 @@ function setParam(a, name, v) {
         <b v-else class="gg-mono">{{ a.fn || ('annotation_' + a.name) }}</b>
         <span style="flex:1" />
         <template v-if="a.kind === 'annotate'">
-          <el-select v-model="a.geom" size="small" style="width:120px" filterable>
+          <el-select :model-value="a.geom" size="small" style="width:120px" filterable
+            @update:model-value="(v) => spec.setAnnotationGeom(i, v)">
             <el-option v-for="g in annotateGeoms" :key="g" :value="g" :label="g" />
           </el-select>
         </template>
@@ -93,7 +90,7 @@ function setParam(a, name, v) {
         :key="p.name" class="p-row">
         <label>{{ p.label }}</label>
         <ParamControl :schema="p" :model-value="a.params[p.name] ?? null"
-          @update:model-value="setParam(a, p.name, $event)" />
+          @update:model-value="setParam(i, p.name, $event)" />
       </div>
     </div>
 

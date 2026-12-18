@@ -38,11 +38,10 @@ const usedParams = computed(() => {
 
 function getP(obj, name) { return obj?.[name] ?? null }
 function setParam(name, v) { spec.setLayerParam(spec.selectedLayer, name, v) }
+function setStat(v) { spec.setLayerStat(spec.selectedLayer, v || '') }
+function setPosition(v) { spec.setLayerPosition(spec.selectedLayer, { type: v || '', params: {} }) }
 function setPositionParam(name, v) {
-  const pos = spec.spec.layers[spec.selectedLayer].position
-  if (!pos) return
-  if (v === null) delete pos.params[name]
-  else pos.params[name] = v
+  spec.setLayerPositionParam(spec.selectedLayer, name, v)
 }
 </script>
 
@@ -54,7 +53,7 @@ function setPositionParam(name, v) {
         <div class="pp-lab"><label>stat</label></div>
         <div class="pp-ctl">
           <el-select :model-value="spec.curLayer.stat" size="small" filterable class="pp-fill"
-            placeholder="geom 默认" @update:model-value="spec.spec.layers[spec.selectedLayer].stat = $event || ''">
+            placeholder="geom 默认" @update:model-value="setStat">
             <el-option value="" :label="`默认 (${meta.geomByName[spec.curLayer.geom]?.defaultStat || 'identity'})`" />
             <el-option v-for="s in meta.stats" :key="s.name" :value="s.name" :label="s.label">
               <span class="opt-row">
@@ -70,7 +69,7 @@ function setPositionParam(name, v) {
         <div class="pp-ctl">
           <el-select :model-value="spec.curLayer.position?.type || ''" size="small" class="pp-fill"
             :placeholder="`默认 (${meta.geomByName[spec.curLayer.geom]?.defaultPosition || 'identity'})`"
-            @update:model-value="(v) => { spec.spec.layers[spec.selectedLayer].position = { type: v || '', params: {} } }">
+            @update:model-value="setPosition">
             <el-option value="" label="（geom 默认）" />
             <el-option v-for="p in meta.positions" :key="p.name" :value="p.name" :label="p.label" />
           </el-select>

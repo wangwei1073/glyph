@@ -9,13 +9,16 @@
 //   两者需要一个通道。用本地 HTTP 最简单，也便于外部调试（curl）。
 //
 // 安全模型（重要）：
-//   控制服务只绑 127.0.0.1，且所有路由要求 x-glyph-token 头。
+//   控制服务只绑 127.0.0.1，且所有路由无条件要求 x-glyph-token 头。
 //   token 由宿主生成一次、持久化在配置文件里，并在启动时回写进 lib/client.js
 //   （浏览器半没有文件系统权限，只能靠宿主改写源文件把 token 交到它手里；
 //   token 绝不经 HTTP 提供，因此被 CORS 放行的来源也拿不到它）。
-//   CORS 只对非公网来源放行（file:// 的 null、127.0.0.1/localhost、配置允许的来源）：
-//   公网页面既读不到响应、POST 预检也会被拒 —— 用户浏览任意网页都无法驱动本服务。
-//   若 client.js 无法回写（只读安装目录等），则放弃 token 校验、退回纯 CORS 白名单。
+//   Origin 白名单只对非公网来源放行（file:// 的 null、127.0.0.1/localhost、配置允许的来源）：
+//   除 OPTIONS 预检外，所有携带 Origin 的请求也要过同一白名单；所有 POST 必须是
+//   application/json（text/plain 等简单请求在读请求体前就被拒绝）。
+//   若 client.js 无法回写（只读安装目录、磁盘满等），则 fail closed：
+//   不启动控制服务、不启动 Glyph，记录 state.lastError 并让 DSH 继续运行；
+//   绝不把服务降级成无 token 校验。
 //
 // 配置（环境变量，都有默认值）：
 //   GLYPH_HOME      Glyph 安装目录     默认自动探测
@@ -29,7 +32,7 @@ import { spawn, execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { existsSync, readFileSync, writeFileSync, readdirSync } from 'node:fs'
 import { createServer as createNetServer } from 'node:net'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -117,7 +120,7 @@ function ensureToken() {
   const t = randomUUID()
   try {
     writeFileSync(CONFIG_FILE, JSON.stringify({ ...f, token: t }, null, 2), 'utf8')
-  } catch { /* 写不进则每次启动生成新的；client 回写也会失败，最终自动放弃 token 校验 */ }
+  } catch { /* 写不进时每次启动生成新的内存 token；client 回写若失败会 fail closed */ }
   return t
 }
 
@@ -129,6 +132,7 @@ function ensureToken() {
 // 结果每跑一次插件，git status 就脏一行 token，一不小心就会把密钥提交进仓库。
 // 现在留 client.template.js（入库、占位值为空），生成物 client.js 只存在于磁盘、
 // 已加入 .gitignore，源文件永远保持干净。
+// 成功返回空串；失败返回可读的错误原因（调用方据此 fail closed）。
 function generateClientBundle(token, controlPort) {
   try {
     const dir = dirname(fileURLToPath(import.meta.url))
@@ -139,16 +143,25 @@ function generateClientBundle(token, controlPort) {
       src = readFileSync(tplFile, 'utf8')
     } catch {
       // 没有模板（老版本安装）→ 退化为直接读现有文件，保持向后兼容
-      src = readFileSync(outFile, 'utf8')
+      try {
+        src = readFileSync(outFile, 'utf8')
+      } catch (e2) {
+        return `读取模板与现有 client.js 均失败：${String(e2 && e2.message || e2)}`
+      }
     }
-    const next = src
-      .replace(/^(\s*)const CONTROL_PORT = \d+.*$/m, `$1const CONTROL_PORT = ${controlPort}`)
-      .replace(/^(\s*)const GLYPH_TOKEN = '[^']*'.*$/m, `$1const GLYPH_TOKEN = '${token}'`)
+    const portRe = /^(\s*)const CONTROL_PORT = \d+.*$/m
+    const tokenRe = /^(\s*)const GLYPH_TOKEN = '[^']*'.*$/m
     // 占位行没匹配到 → 模板版本与宿主不一致，不能保证客户端带上 token
-    if (next === src) return false
+    if (!portRe.test(src) || !tokenRe.test(src)) return 'client.template.js 缺少 CONTROL_PORT / GLYPH_TOKEN 占位行'
+    const next = src
+      .replace(portRe, `$1const CONTROL_PORT = ${controlPort}`)
+      .replace(tokenRe, `$1const GLYPH_TOKEN = '${token}'`)
+    if (!next.includes(`const GLYPH_TOKEN = '${token}'`)) return '生成 client.js 失败：token 未写入'
     writeFileSync(outFile, next, 'utf8')
-    return true
-  } catch { return false }
+    return ''
+  } catch (e) {
+    return String(e && e.message || e)
+  }
 }
 
 // 记住上次选的项目目录（只在用户显式指定过之后才写）
@@ -193,7 +206,9 @@ const state = {
   workspace: '',      // 当前项目目录
   controlPort: DEFAULTS.controlPort,
   server: null,
-  token: '',          // 控制服务访问凭证；空串表示未启用校验（client.js 回写失败时）
+  token: '',          // 控制服务访问凭证；为空时拒绝启动控制服务（fail closed）
+  controlState: 'stopped', // stopped | listening | error
+  needsReload: false, // true 表示需要用户把插件移到可写目录并重新加载 DSH
   hbTimer: null       // 心跳定时器（宿主 → Glyph /api/heartbeat）
 }
 
@@ -289,6 +304,8 @@ async function start(dir) {
     child.stderr?.on('data', (b) => { errBuf = (errBuf + b.toString()).slice(-4000) })
     child.stdout?.on('data', () => {})
     child.on('exit', (code) => {
+      // 只清理属于这个子进程的状态：stop() 后立刻重启时，旧进程的 exit 可能晚于新进程启动
+      if (state.child !== child) return
       stopHeartbeat()
       state.child = null
       if (code !== 0 && !state.lastError) {
@@ -355,8 +372,35 @@ function status() {
     rscript: DEFAULTS.rscript,
     configFile: CONFIG_FILE,
     tokenEnforced: !!state.token,
+    controlServer: !!state.server,
+    controlState: state.controlState,
+    needsReload: state.needsReload,
     error: state.lastError
   }
+}
+
+/** 关闭控制服务并等待端口释放。可重复调用。 */
+export async function stopControlServer() {
+  const srv = state.server
+  state.server = null
+  if (!srv) return
+  await new Promise((resolve) => {
+    try {
+      if (!srv.listening) { srv.close(() => resolve()); return }
+      srv.close(() => resolve())
+      // 浏览器半 fetch 会复用 keep-alive 连接；主动关掉，避免 server.close 一直等
+      srv.closeAllConnections?.()
+    } catch {
+      resolve()
+    }
+  })
+  if (state.controlState !== 'error') state.controlState = 'stopped'
+}
+
+/** 插件完整清理：停 Glyph 子进程（含心跳）并关闭控制服务。可重复调用。 */
+export async function dispose() {
+  stop()
+  await stopControlServer()
 }
 
 /** 把代码推给 Glyph 的编辑器。 */
@@ -387,6 +431,18 @@ function originAllowed(origin) {
   return Array.isArray(extra) && extra.some(e => String(e) === o)
 }
 
+function tokenMatches(got) {
+  if (!state.token || typeof got !== 'string') return false
+  const a = Buffer.from(got, 'utf8')
+  const b = Buffer.from(state.token, 'utf8')
+  return a.length === b.length && timingSafeEqual(a, b)
+}
+
+function isJsonContentType(req) {
+  const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase()
+  return ct === 'application/json'
+}
+
 function json(res, code, obj, origin) {
   const headers = { 'Content-Type': 'application/json; charset=utf-8' }
   if (origin && originAllowed(origin)) {
@@ -403,21 +459,40 @@ function json(res, code, obj, origin) {
   res.end(JSON.stringify(obj))
 }
 
+const MAX_BODY_BYTES = 2 * 1024 * 1024
+
+function httpError(statusCode, message) {
+  return Object.assign(new Error(message), { statusCode })
+}
+
 function readBody(req) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    // 纵深防御：即使路由漏检，readBody 自身也绝不解析 text/plain 等简单请求
+    if (!isJsonContentType(req)) return reject(httpError(415, 'POST 请求必须使用 Content-Type: application/json'))
     const chunks = []
-    req.on('data', c => chunks.push(c))
+    let size = 0
+    req.on('data', c => {
+      size += c.length
+      if (size > MAX_BODY_BYTES) { reject(httpError(413, '请求体过大')); req.destroy(); return }
+      chunks.push(c)
+    })
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8')
       if (!raw) return resolve({})
-      try { resolve(JSON.parse(raw)) } catch { resolve({}) }
+      try { resolve(JSON.parse(raw)) } catch { reject(httpError(400, '请求体不是合法 JSON')) }
     })
-    req.on('error', () => resolve({}))
+    req.on('error', (e) => reject(e))
   })
 }
 
 function startControlServer() {
-  if (state.server) return
+  if (state.server) return true
+  if (!state.token) {
+    state.controlState = 'error'
+    state.needsReload = true
+    state.lastError = '控制服务未启动：缺少访问 token（插件目录可能不可写）。请将插件复制到可写目录后重新加载 DSH。'
+    return false
+  }
   const srv = createServer(async (req, res) => {
     const origin = req.headers.origin || ''
     const url = new URL(req.url || '/', 'http://127.0.0.1')
@@ -427,13 +502,22 @@ function startControlServer() {
       if (originAllowed(origin)) return json(res, 204, {}, origin)
       return json(res, 403, { ok: false, error: '来源不被允许' })
     }
-    // token 校验（GET/POST 一律要求）：token 只存在于配置文件与 client.js，
+    // 纵深防御：非 OPTIONS 请求也校验 Origin；没有 Origin 的本地工具（curl）靠下一行的 token 把关
+    if (origin && !originAllowed(origin)) {
+      return json(res, 403, { ok: false, error: '来源不被允许' })
+    }
+    // token 校验（GET/POST 所有路由无条件要求，无 token 状态一律拒绝）：token 只存在于配置文件与 client.js，
     // 不经 HTTP 提供，所以即使来源被 CORS 放行也伪造不了它
-    if (state.token && req.headers['x-glyph-token'] !== state.token) {
+    if (!tokenMatches(req.headers['x-glyph-token'])) {
       return json(res, 403, {
         ok: false,
         error: 'token 缺失或不匹配（客户端与宿主不同步？重启 DSH 或硬刷新页面）'
       }, origin)
+    }
+    // POST 必须是 application/json：浏览器跨站简单请求（text/plain）无法触发预检，
+    // 这里直接拒绝，readBody 也会再查一次
+    if (req.method === 'POST' && !isJsonContentType(req)) {
+      return json(res, 415, { ok: false, error: 'POST 请求必须使用 Content-Type: application/json' }, origin)
     }
     try {
       if (p === '/status' && req.method === 'GET') return json(res, 200, { ok: true, ...status() }, origin)
@@ -493,15 +577,24 @@ function startControlServer() {
       }
       return json(res, 404, { ok: false, error: 'not found' }, origin)
     } catch (e) {
-      return json(res, 500, { ok: false, error: String(e && e.message || e) }, origin)
+      return json(res, Number(e && e.statusCode) || 500, { ok: false, error: String(e && e.message || e) }, origin)
     }
   })
   srv.on('error', (e) => {
     state.lastError = `控制服务端口 ${state.controlPort} 不可用：${e.message}`
+    state.controlState = 'error'
+    if (state.server === srv) state.server = null
   })
-  srv.listen(state.controlPort, '127.0.0.1')
+  srv.listen(state.controlPort, '127.0.0.1', () => {
+    if (state.server === srv) state.controlState = 'listening'
+  })
   state.server = srv
+  state.controlState = 'starting'
+  return true
 }
+
+/** 只读状态快照（测试/诊断用；控制服务上的 /status 返回同一份数据）。 */
+export { status as getStatus }
 
 // ---- 插件入口 ----
 // cordis 约定：模块要同时导出 name 与 apply（缺少 name 时加载器不会把它当作插件行）。
@@ -511,17 +604,39 @@ export const name = 'glyph'
 // 项目目录取「DSH 进程的工作目录」——也就是用户启动 DSH 的项目文件夹。
 export function apply(ctx) {
   // 整个启动过程包在 try/catch 里：插件出问题绝不能影响 DSH 自身启动
+  const cleanup = () => { dispose().catch(() => { /* 忽略清理错误 */ }) }
   try {
     // token：生成/读取 → 回写 client.js（浏览器半从同一目录加载它，刷新后即持有 token）。
-    // 回写失败（只读目录/版本不一致）时放弃 token 校验，退回纯 CORS 白名单模式。
+    // 回写失败（只读目录/版本不一致/磁盘满）时 fail closed：不启动控制服务、不启动 Glyph，
+    // 把原因记入 state.lastError；DSH 本身继续运行。
     state.token = ensureToken()
-    if (!generateClientBundle(state.token, DEFAULTS.controlPort)) state.token = ''
-    startControlServer()
+    state.lastError = ''
+    state.needsReload = false
+    const bundleErr = generateClientBundle(state.token, DEFAULTS.controlPort)
+    if (bundleErr) {
+      state.controlState = 'error'
+      state.needsReload = true
+      state.lastError =
+        `插件目录不可写，无法生成 plugin/lib/client.js（${bundleErr}）。` +
+        '为避免启动无鉴权的控制服务，已拒绝启动控制服务与 Glyph。' +
+        '请把插件复制到可写目录后重新加载 DSH/重启。'
+      console.error('[glyph] ' + state.lastError)
+      ctx?.effect?.(() => cleanup)
+      return
+    }
+    if (!startControlServer()) {
+      console.error('[glyph] ' + state.lastError)
+      ctx?.effect?.(() => cleanup)
+      return
+    }
     const ws = DEFAULTS.dataDir || loadSavedDir() || DEFAULTS.home
     start(ws).catch(() => { /* 失败信息记录在 status 里 */ })
-    ctx?.effect?.(() => () => { stop() })
+    ctx?.effect?.(() => cleanup)
   } catch (e) {
     // 记录但不抛出
     state.lastError = String(e && e.message || e)
+    state.controlState = 'error'
+    state.needsReload = true
+    console.error('[glyph] ' + state.lastError)
   }
 }

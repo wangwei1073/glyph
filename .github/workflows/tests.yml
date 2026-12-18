@@ -23,7 +23,8 @@ jobs:
         with:
           r-version: 'release'
 
-      # 与 plugin/README.md 的包清单保持一致（缺包的用例会被跳过而不是失败）
+      # 与 plugin/README.md 的包清单保持一致，并装齐测试实际用到的可选包：
+      # 缺包时测试会打印 [SKIP] 并跳过（CI 用 GLYPH_TESTS_FAIL_ON_SKIP 把跳过判失败）
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           packages: |
@@ -54,8 +55,19 @@ jobs:
             any::hrbrthemes
             any::patchwork
             any::plotly
+            any::RSQLite
+            any::DBI
+            any::writexl
+            any::flextable
+            any::officer
+            any::zip
+            any::stringi
+            any::ggsignif
+            any::tidyr
 
       - name: Run test suite
+        env:
+          GLYPH_TESTS_FAIL_ON_SKIP: "1"
         run: Rscript run_tests.R
 
   js-tests:
@@ -66,6 +78,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
 
       - name: Run frontend unit tests
         run: |

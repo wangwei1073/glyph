@@ -50,12 +50,34 @@ function userSeq(s) {
   const m = String(s.name || '').match(/(\d+)\s*$/)
   return m ? Number(m[1]) : 0
 }
+function sourceSpecOf(src) {
+  if (!src) return { type: 'none' }
+  return src.type === 'dataset' ? { type: 'dataset', name: src.name }
+    : src.type === 'user' ? { type: 'user', id: src.name } : { type: 'none' }
+}
+function sameSource(a, b) {
+  return JSON.stringify(a || { type: 'none' }) === JSON.stringify(b || { type: 'none' })
+}
+// 换源必须先把新 source（以及 store 清理旧列绑定的 prep）写入 spec，再 refresh；
+// 否则新数据的列会按旧数据的 filter/mutate 计算，直接 400 并回退原始列。
 async function onSelect(key) {
-  await data.select(key)
-  const src = data.current
+  const src = data.sources.find(s => `${s.type}:${s.name}` === key)
   if (src) {
-    spec.setSource(src.type === 'dataset' ? { type: 'dataset', name: src.name }
-      : src.type === 'user' ? { type: 'user', id: src.name } : { type: 'none' })
+    const next = sourceSpecOf(src)
+    if (!sameSource(spec.spec.data.source, next)) spec.setSource(next)
+  }
+  await data.select(key)
+}
+// 上传/粘贴的 data store action 会自行 select；若核 store 没有在 select 前同步 source，
+// 这里补上（setSource 只在真实变化时记录历史并清旧 prep），再用新 prep 刷新列。
+async function syncSourceAfterLoad() {
+  const src = data.current
+  if (!src) return
+  const next = sourceSpecOf(src)
+  const already = sameSource(spec.spec.data.source, next)
+  if (!already) {
+    spec.setSource(next)
+    await data.select(`${src.type}:${src.name}`)
   }
 }
 
@@ -65,7 +87,7 @@ async function prepareSource(u) {
 }
 async function onImported(src) {
   await data.load()
-  if (src && src.id) onSelect(`user:${src.id}`)
+  if (src && src.id) await onSelect(`user:${src.id}`)
   importVisible.value = false
   if (src) ElMessage.success(`已导入：${src.label}（${src.nrow}×${src.ncol}），可在「数据准备」中清洗与转换`)
 }
@@ -88,6 +110,7 @@ async function onFile(e) {
       sheetDialog.value = true
       return
     }
+    await syncSourceAfterLoad()
     ElMessage.success(`已载入 ${f.name}`)
   } catch (err) {
     ElMessage.error('载入失败: ' + err.message)
@@ -105,6 +128,7 @@ async function confirmSheet() {
   uploading.value = true
   try {
     await data.upload(pendingFile, idx)
+    await syncSourceAfterLoad()
     ElMessage.success(`已载入 ${pendingFile.name}（工作表：${sheetPick.value}）`)
   } catch (err) {
     ElMessage.error('载入失败: ' + err.message)
@@ -119,8 +143,7 @@ async function doPaste() {
   if (!pasteText.value.trim()) return
   try {
     await data.paste(pasteText.value)
-    const src = data.current
-    if (src) spec.setSource({ type: 'user', id: src.name })
+    await syncSourceAfterLoad()
     pasteVisible.value = false
     pasteText.value = ''
     ElMessage.success('粘贴数据已载入')
@@ -177,11 +200,18 @@ const prepCount = computed(() => {
   n += (sd.types || []).filter(t => !t.disabled && t.name && t.type).length
   n += (sd.text || []).filter(t => !t.disabled && t.name && t.op).length
   n += (sd.outliers || []).filter(o => !o.disabled && o.name).length
+  n += (sd.fillna || []).filter(f => !f.disabled && f.name).length
   return n
 })
+// 输入类修改按字段 key 合并连续按键为一步撤销（select / switch 也是一次一步）
+function setPrepField(key, target, prop, value) {
+  spec.recordEdit(key)
+  target[prop] = value
+}
+function editPrep(key) { spec.recordEdit(key) }
 function addFill() {
-  if (!Array.isArray(spec.spec.data.fillna)) spec.spec.data.fillna = []
   spec.pushHistory()
+  if (!Array.isArray(spec.spec.data.fillna)) spec.spec.data.fillna = []
   spec.spec.data.fillna.push({ name: '', method: 'constant', value: '', disabled: false })
 }
 function rmFill(i) {
@@ -189,8 +219,8 @@ function rmFill(i) {
   spec.spec.data.fillna.splice(i, 1)
 }
 function addOutlier() {
-  if (!Array.isArray(spec.spec.data.outliers)) spec.spec.data.outliers = []
   spec.pushHistory()
+  if (!Array.isArray(spec.spec.data.outliers)) spec.spec.data.outliers = []
   spec.spec.data.outliers.push({ name: '', method: 'iqr', k: 1.5, action: 'flag', disabled: false })
 }
 function rmOutlier(i) {
@@ -198,8 +228,8 @@ function rmOutlier(i) {
   spec.spec.data.outliers.splice(i, 1)
 }
 function addText() {
-  if (!Array.isArray(spec.spec.data.text)) spec.spec.data.text = []
   spec.pushHistory()
+  if (!Array.isArray(spec.spec.data.text)) spec.spec.data.text = []
   spec.spec.data.text.push({ name: '', op: 'trim', from: '', to: '', disabled: false })
 }
 function rmText(i) {
@@ -207,8 +237,8 @@ function rmText(i) {
   spec.spec.data.text.splice(i, 1)
 }
 function addType() {
-  if (!Array.isArray(spec.spec.data.types)) spec.spec.data.types = []
   spec.pushHistory()
+  if (!Array.isArray(spec.spec.data.types)) spec.spec.data.types = []
   spec.spec.data.types.push({ name: '', type: 'num', disabled: false })
 }
 function rmType(i) {
@@ -217,6 +247,7 @@ function rmType(i) {
 }
 function addMutate() {
   spec.pushHistory()
+  if (!Array.isArray(spec.spec.data.mutate)) spec.spec.data.mutate = []
   spec.spec.data.mutate.push({ name: '', expr: '' })
 }
 function rmMutate(i) {
@@ -305,9 +336,11 @@ function insertName(name) {
   if (t && typeof t === 'object' && t.type === 'mutate') {
     const m = spec.spec.data.mutate[t.idx]
     if (!m) return
+    editPrep(`prep.mutate.${t.idx}.expr`)
     const cur = m.expr || ''
     m.expr = cur + (cur && !/\s$/.test(cur) ? ' ' : '') + name + ' '
   } else {
+    editPrep('prep.filter')
     const cur = spec.spec.data.filter || ''
     spec.spec.data.filter = cur + (cur && !/\s$/.test(cur) ? ' ' : '') + name + ' '
   }
@@ -469,12 +502,12 @@ function openPreview(colName = '') {
           <span class="hint">先转换类型，再做筛选/派生</span>
         </div>
         <div v-for="(t, i) in spec.spec.data.types" :key="i" class="ps-line">
-          <el-select v-model="t.name" size="small" filterable placeholder="选择列" style="flex:1;min-width:0"
-            :disabled="!!t.disabled" @change="prepChanged">
+          <el-select :model-value="t.name" size="small" filterable placeholder="选择列" style="flex:1;min-width:0"
+            :disabled="!!t.disabled" @update:model-value="(v) => setPrepField(`prep.type.${i}.name`, t, 'name', v)" @change="prepChanged">
             <el-option v-for="c in data.columns" :key="c.name" :value="c.name" :label="c.name" />
           </el-select>
-          <el-select v-model="t.type" size="small" style="width:110px" :disabled="!!t.disabled"
-            @change="prepChanged">
+          <el-select :model-value="t.type" size="small" style="width:110px" :disabled="!!t.disabled"
+            @update:model-value="(v) => setPrepField(`prep.type.${i}.type`, t, 'type', v)" @change="prepChanged">
             <el-option value="num" label="数值 num" />
             <el-option value="chr" label="字符 chr" />
             <el-option value="fct" label="因子 fct" />
@@ -485,7 +518,7 @@ function openPreview(colName = '') {
             <el-icon><Delete /></el-icon>
           </el-button>
           <el-switch size="small" :model-value="!t.disabled" title="启用/停用此步"
-            @update:model-value="(v) => { t.disabled = !v; prepChanged() }" />
+            @update:model-value="(v) => { editPrep(`prep.type.${i}.disabled`); t.disabled = !v; prepChanged() }" />
         </div>
         <el-button size="small" text @click="addType"><el-icon><Plus /></el-icon>类型转换</el-button>
       </div>
@@ -496,12 +529,12 @@ function openPreview(colName = '') {
           <span class="hint">去空格 / 大小写 / 替换</span>
         </div>
         <div v-for="(tx, i) in spec.spec.data.text" :key="i" class="ps-line">
-          <el-select v-model="tx.name" size="small" filterable placeholder="选择列" style="flex:1;min-width:0"
-            :disabled="!!tx.disabled" @change="prepChanged">
+          <el-select :model-value="tx.name" size="small" filterable placeholder="选择列" style="flex:1;min-width:0"
+            :disabled="!!tx.disabled" @update:model-value="(v) => setPrepField(`prep.text.${i}.name`, tx, 'name', v)" @change="prepChanged">
             <el-option v-for="c in data.columns" :key="c.name" :value="c.name" :label="c.name" />
           </el-select>
-          <el-select v-model="tx.op" size="small" style="width:110px" :disabled="!!tx.disabled"
-            @change="prepChanged">
+          <el-select :model-value="tx.op" size="small" style="width:110px" :disabled="!!tx.disabled"
+            @update:model-value="(v) => setPrepField(`prep.text.${i}.op`, tx, 'op', v)" @change="prepChanged">
             <el-option value="trim" label="去空格" />
             <el-option value="upper" label="转大写" />
             <el-option value="lower" label="转小写" />
@@ -509,24 +542,24 @@ function openPreview(colName = '') {
             <el-option value="split" label="拆分列" />
           </el-select>
           <template v-if="tx.op === 'replace'">
-            <el-input v-model="tx.from" size="small" placeholder="查找" style="width:80px"
-              :disabled="!!tx.disabled" @change="prepChanged" />
-            <el-input v-model="tx.to" size="small" placeholder="替换为" style="width:80px"
-              :disabled="!!tx.disabled" @change="prepChanged" />
+            <el-input :model-value="tx.from" size="small" placeholder="查找" style="width:80px"
+              :disabled="!!tx.disabled" @update:model-value="(v) => setPrepField(`prep.text.${i}.from`, tx, 'from', v)" @change="prepChanged" />
+            <el-input :model-value="tx.to" size="small" placeholder="替换为" style="width:80px"
+              :disabled="!!tx.disabled" @update:model-value="(v) => setPrepField(`prep.text.${i}.to`, tx, 'to', v)" @change="prepChanged" />
           </template>
           <template v-else-if="tx.op === 'split'">
-            <el-input v-model="tx.sep" size="small" placeholder="分隔符" style="width:70px"
-              :disabled="!!tx.disabled" @change="prepChanged" />
-            <el-input v-model="tx.into1" size="small" placeholder="新列1" style="width:90px"
-              :disabled="!!tx.disabled" @change="prepChanged" />
-            <el-input v-model="tx.into2" size="small" placeholder="新列2" style="width:90px"
-              :disabled="!!tx.disabled" @change="prepChanged" />
+            <el-input :model-value="tx.sep" size="small" placeholder="分隔符" style="width:70px"
+              :disabled="!!tx.disabled" @update:model-value="(v) => setPrepField(`prep.text.${i}.sep`, tx, 'sep', v)" @change="prepChanged" />
+            <el-input :model-value="tx.into1" size="small" placeholder="新列1" style="width:90px"
+              :disabled="!!tx.disabled" @update:model-value="(v) => setPrepField(`prep.text.${i}.into1`, tx, 'into1', v)" @change="prepChanged" />
+            <el-input :model-value="tx.into2" size="small" placeholder="新列2" style="width:90px"
+              :disabled="!!tx.disabled" @update:model-value="(v) => setPrepField(`prep.text.${i}.into2`, tx, 'into2', v)" @change="prepChanged" />
           </template>
           <el-button size="small" text type="danger" @click="() => { rmText(i); prepChanged() }">
             <el-icon><Delete /></el-icon>
           </el-button>
           <el-switch size="small" :model-value="!tx.disabled" title="启用/停用此步"
-            @update:model-value="(v) => { tx.disabled = !v; prepChanged() }" />
+            @update:model-value="(v) => { editPrep(`prep.text.${i}.disabled`); tx.disabled = !v; prepChanged() }" />
         </div>
         <el-button size="small" text @click="addText"><el-icon><Plus /></el-icon>文本清洗</el-button>
       </div>
@@ -537,19 +570,19 @@ function openPreview(colName = '') {
           <span class="hint">IQR / z-score · 默认标记，不删数据</span>
         </div>
         <div v-for="(o, i) in spec.spec.data.outliers" :key="i" class="ps-line">
-          <el-select v-model="o.name" size="small" filterable placeholder="数值列" style="flex:1;min-width:0"
-            :disabled="!!o.disabled" @change="prepChanged">
+          <el-select :model-value="o.name" size="small" filterable placeholder="数值列" style="flex:1;min-width:0"
+            :disabled="!!o.disabled" @update:model-value="(v) => setPrepField(`prep.outlier.${i}.name`, o, 'name', v)" @change="prepChanged">
             <el-option v-for="c in numericColumns" :key="c.name" :value="c.name" :label="c.name" />
           </el-select>
-          <el-select v-model="o.method" size="small" style="width:100px" :disabled="!!o.disabled"
-            @change="prepChanged">
+          <el-select :model-value="o.method" size="small" style="width:100px" :disabled="!!o.disabled"
+            @update:model-value="(v) => setPrepField(`prep.outlier.${i}.method`, o, 'method', v)" @change="prepChanged">
             <el-option value="iqr" label="IQR" />
             <el-option value="z" label="z-score" />
           </el-select>
-          <el-input-number v-model="o.k" :min="0.1" :step="0.5" size="small" style="width:90px"
-            :disabled="!!o.disabled" @change="prepChanged" />
-          <el-select v-model="o.action" size="small" style="width:96px" :disabled="!!o.disabled"
-            @change="prepChanged">
+          <el-input-number :model-value="o.k" :min="0.1" :step="0.5" size="small" style="width:90px"
+            :disabled="!!o.disabled" @update:model-value="(v) => setPrepField(`prep.outlier.${i}.k`, o, 'k', v)" @change="prepChanged" />
+          <el-select :model-value="o.action" size="small" style="width:96px" :disabled="!!o.disabled"
+            @update:model-value="(v) => setPrepField(`prep.outlier.${i}.action`, o, 'action', v)" @change="prepChanged">
             <el-option value="flag" label="标记" />
             <el-option value="drop" label="删除行" />
             <el-option value="winsor" label="缩尾" />
@@ -558,7 +591,7 @@ function openPreview(colName = '') {
             <el-icon><Delete /></el-icon>
           </el-button>
           <el-switch size="small" :model-value="!o.disabled" title="启用/停用此步"
-            @update:model-value="(v) => { o.disabled = !v; prepChanged() }" />
+            @update:model-value="(v) => { editPrep(`prep.outlier.${i}.disabled`); o.disabled = !v; prepChanged() }" />
         </div>
         <el-button size="small" text @click="addOutlier"><el-icon><Plus /></el-icon>异常值</el-button>
       </div>
@@ -569,16 +602,17 @@ function openPreview(colName = '') {
           <span class="hint">先执行，供筛选与绘图使用</span>
         </div>
         <div v-for="(m, i) in spec.spec.data.mutate" :key="i" class="ps-line">
-          <el-input v-model="m.name" size="small" placeholder="列名" style="width:110px"
-            :disabled="!!m.disabled" @change="prepChanged" />
-          <el-input v-model="m.expr" size="small" class="gg-mono" placeholder="R 表达式，如 hwy / displ"
+          <el-input :model-value="m.name" size="small" placeholder="列名" style="width:110px"
+            :disabled="!!m.disabled" @update:model-value="(v) => setPrepField(`prep.mutate.${i}.name`, m, 'name', v)" @change="prepChanged" />
+          <el-input :model-value="m.expr" size="small" class="gg-mono" placeholder="R 表达式，如 hwy / displ"
             style="flex:1;min-width:0" :disabled="!!m.disabled"
+            @update:model-value="(v) => setPrepField(`prep.mutate.${i}.expr`, m, 'expr', v)"
             @focus="activeExpr = { type: 'mutate', idx: i }" @change="prepChanged" />
           <el-button size="small" text type="danger" @click="() => { rmMutate(i); prepChanged() }">
             <el-icon><Delete /></el-icon>
           </el-button>
           <el-switch size="small" :model-value="!m.disabled" title="启用/停用此步"
-            @update:model-value="(v) => { m.disabled = !v; prepChanged() }" />
+            @update:model-value="(v) => { editPrep(`prep.mutate.${i}.disabled`); m.disabled = !v; prepChanged() }" />
         </div>
         <el-button size="small" text @click="addMutate"><el-icon><Plus /></el-icon>新增列</el-button>
       </div>
@@ -590,15 +624,19 @@ function openPreview(colName = '') {
           <span class="hint">按所选列删除缺失行</span>
           <span style="flex:1" />
           <el-switch size="small" :model-value="!spec.spec.data.dropnaDisabled"
-            @update:model-value="(v) => { spec.spec.data.dropnaDisabled = !v; prepChanged() }" />
+            @update:model-value="(v) => { editPrep('prep.dropnaDisabled'); spec.spec.data.dropnaDisabled = !v; prepChanged() }" />
         </div>
         <div class="ps-line">
-          <el-select v-model="spec.spec.data.dropnaCols" multiple collapse-tags size="small"
-            placeholder="选择列（可多选）" style="flex:1" :disabled="!!spec.spec.data.dropnaDisabled">
+          <el-select :model-value="spec.spec.data.dropnaCols" multiple collapse-tags size="small"
+            placeholder="选择列（可多选）" style="flex:1" :disabled="!!spec.spec.data.dropnaDisabled"
+            @update:model-value="(v) => setPrepField('prep.dropnaCols', spec.spec.data, 'dropnaCols', v)"
+            @change="prepChanged">
             <el-option v-for="c in data.columns" :key="c.name" :value="c.name" :label="c.name" />
           </el-select>
-          <el-select v-model="spec.spec.data.dropnaHow" size="small" style="width:110px"
-            :disabled="!!spec.spec.data.dropnaDisabled">
+          <el-select :model-value="spec.spec.data.dropnaHow" size="small" style="width:110px"
+            :disabled="!!spec.spec.data.dropnaDisabled"
+            @update:model-value="(v) => setPrepField('prep.dropnaHow', spec.spec.data, 'dropnaHow', v)"
+            @change="prepChanged">
             <el-option value="any" label="任一缺失" />
             <el-option value="all" label="全部缺失" />
           </el-select>
@@ -612,24 +650,25 @@ function openPreview(colName = '') {
           <span class="hint">常数 / 均值 / 中位数 / 众数</span>
         </div>
         <div v-for="(f, i) in spec.spec.data.fillna" :key="i" class="ps-line">
-          <el-select v-model="f.name" size="small" filterable placeholder="选择列" style="flex:1;min-width:0"
-            :disabled="!!f.disabled" @change="prepChanged">
+          <el-select :model-value="f.name" size="small" filterable placeholder="选择列" style="flex:1;min-width:0"
+            :disabled="!!f.disabled" @update:model-value="(v) => setPrepField(`prep.fillna.${i}.name`, f, 'name', v)" @change="prepChanged">
             <el-option v-for="c in data.columns" :key="c.name" :value="c.name" :label="c.name" />
           </el-select>
-          <el-select v-model="f.method" size="small" style="width:110px" :disabled="!!f.disabled"
-            @change="prepChanged">
+          <el-select :model-value="f.method" size="small" style="width:110px" :disabled="!!f.disabled"
+            @update:model-value="(v) => setPrepField(`prep.fillna.${i}.method`, f, 'method', v)" @change="prepChanged">
             <el-option value="constant" label="常数" />
             <el-option value="mean" label="均值" />
             <el-option value="median" label="中位数" />
             <el-option value="mode" label="众数" />
           </el-select>
-          <el-input v-if="f.method === 'constant'" v-model="f.value" size="small" placeholder="填充值"
-            style="width:90px" :disabled="!!f.disabled" @change="prepChanged" />
+          <el-input v-if="f.method === 'constant'" :model-value="f.value" size="small" placeholder="填充值"
+            style="width:90px" :disabled="!!f.disabled"
+            @update:model-value="(v) => setPrepField(`prep.fillna.${i}.value`, f, 'value', v)" @change="prepChanged" />
           <el-button size="small" text type="danger" @click="() => { rmFill(i); prepChanged() }">
             <el-icon><Delete /></el-icon>
           </el-button>
           <el-switch size="small" :model-value="!f.disabled" title="启用/停用此步"
-            @update:model-value="(v) => { f.disabled = !v; prepChanged() }" />
+            @update:model-value="(v) => { editPrep(`prep.fillna.${i}.disabled`); f.disabled = !v; prepChanged() }" />
         </div>
         <el-button size="small" text @click="addFill"><el-icon><Plus /></el-icon>缺失值填充</el-button>
       </div>
@@ -640,10 +679,11 @@ function openPreview(colName = '') {
           <span class="hint">R 逻辑表达式；点击下方列名插入</span>
           <span style="flex:1" />
           <el-switch size="small" :model-value="!spec.spec.data.filterDisabled"
-            @update:model-value="(v) => { spec.spec.data.filterDisabled = !v; prepChanged() }" />
+            @update:model-value="(v) => { editPrep('prep.filterDisabled'); spec.spec.data.filterDisabled = !v; prepChanged() }" />
         </div>
-        <el-input ref="filterInput" v-model="spec.spec.data.filter" type="textarea" :rows="2" class="gg-mono"
+        <el-input ref="filterInput" :model-value="spec.spec.data.filter" type="textarea" :rows="2" class="gg-mono"
           placeholder="如: hwy > 20 & class == 'suv'" :disabled="!!spec.spec.data.filterDisabled"
+          @update:model-value="(v) => setPrepField('prep.filter', spec.spec.data, 'filter', v)"
           @focus="activeExpr = 'filter'" @change="prepChanged" />
         <div class="chips">
           <el-tag v-for="c in data.columns" :key="c.name" class="col-chip" :disable-transitions="true"
@@ -658,11 +698,13 @@ function openPreview(colName = '') {
           <span class="hint">按所选列去重；不选则按全部列</span>
           <span style="flex:1" />
           <el-switch size="small" :model-value="!!spec.spec.data.dedupEnabled"
-            @update:model-value="(v) => { spec.spec.data.dedupEnabled = v; prepChanged() }" />
+            @update:model-value="(v) => { editPrep('prep.dedupEnabled'); spec.spec.data.dedupEnabled = v; prepChanged() }" />
         </div>
         <div class="ps-line">
-          <el-select v-model="spec.spec.data.dedupCols" multiple collapse-tags size="small"
-            placeholder="全部列（默认）" style="flex:1" :disabled="!spec.spec.data.dedupEnabled">
+          <el-select :model-value="spec.spec.data.dedupCols" multiple collapse-tags size="small"
+            placeholder="全部列（默认）" style="flex:1" :disabled="!spec.spec.data.dedupEnabled"
+            @update:model-value="(v) => setPrepField('prep.dedupCols', spec.spec.data, 'dedupCols', v)"
+            @change="prepChanged">
             <el-option v-for="c in data.columns" :key="c.name" :value="c.name" :label="c.name" />
           </el-select>
         </div>
@@ -675,14 +717,16 @@ function openPreview(colName = '') {
           <span class="hint">按随机种子抽取固定行数</span>
           <span style="flex:1" />
           <el-switch size="small" :model-value="!spec.spec.data.sampleDisabled"
-            @update:model-value="(v) => { spec.spec.data.sampleDisabled = !v; prepChanged() }" />
+            @update:model-value="(v) => { editPrep('prep.sampleDisabled'); spec.spec.data.sampleDisabled = !v; prepChanged() }" />
         </div>
         <div class="ps-line">
-          <el-input-number v-model="spec.spec.data.sample" :min="1" size="small" placeholder="行数"
-            :disabled="!!spec.spec.data.sampleDisabled" controls-position="right" style="width:130px" @change="prepChanged" />
+          <el-input-number :model-value="spec.spec.data.sample" :min="1" size="small" placeholder="行数"
+            :disabled="!!spec.spec.data.sampleDisabled" controls-position="right" style="width:130px"
+            @update:model-value="(v) => setPrepField('prep.sample', spec.spec.data, 'sample', v)" @change="prepChanged" />
           <span class="unit">行</span>
-          <el-input-number v-model="spec.spec.data.seed" :min="0" size="small" placeholder="种子"
-            :disabled="!!spec.spec.data.sampleDisabled" controls-position="right" style="width:130px" @change="prepChanged" />
+          <el-input-number :model-value="spec.spec.data.seed" :min="0" size="small" placeholder="种子"
+            :disabled="!!spec.spec.data.sampleDisabled" controls-position="right" style="width:130px"
+            @update:model-value="(v) => setPrepField('prep.seed', spec.spec.data, 'seed', v)" @change="prepChanged" />
           <span class="unit">种子</span>
           <span style="flex:1" />
           <el-button size="small" text @click="resetPrep"><el-icon><RefreshLeft /></el-icon>重置准备</el-button>

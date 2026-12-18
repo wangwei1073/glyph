@@ -17,7 +17,7 @@ if not defined RSCRIPT (
 )
 if not defined RSCRIPT where Rscript >nul 2>nul && set "RSCRIPT=Rscript"
 if not defined RSCRIPT (
-  echo [错误] 未找到 R。请安装 R 4.6+，或将其路径加入本脚本。
+  echo [错误] 未找到 R。请安装 R 4.2+（推荐 4.6+），或将其路径加入本脚本。
   pause
   exit /b 1
 )

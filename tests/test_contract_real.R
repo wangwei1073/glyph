@@ -1,10 +1,19 @@
 # 用真实绘图管线验证契约适配层（不是构造数据）
 #
-# 与 tests/test-contract.R 的区别：那个只验结构；这个真跑
+# 与 tests/test_contract.R 的区别：那个只验结构；这个真跑
 #   spec → spec_to_code（生成 R 代码）→ ggspec_render_file（真出 PNG）
 # 再用真实产出调用 gg_contract_result。
 #
-# 运行：Rscript tests/verify-contract-real.R
+# 运行：Rscript tests/test_contract_real.R（由 run_tests.R 自动发现）
+
+# ---- 锚定仓库根（允许从任意工作目录直接运行）----
+argsfile <- grep("^--file=", commandArgs(FALSE), value = TRUE)
+if (length(argsfile)) {
+  sd <- dirname(normalizePath(sub("^--file=", "", argsfile[1]), winslash = "/",
+                             mustWork = FALSE))
+  root <- if (identical(basename(sd), "tests")) dirname(sd) else sd
+  if (file.exists(file.path(root, "R", "contract.R"))) setwd(root)
+}
 
 # ---- 载入源码（Glyph 不是包，直接 source）----
 for (f in list.files("R", pattern = "\\.R$", full.names = TRUE)) {
@@ -87,6 +96,14 @@ chk("extras.spec 存了规格", is.list(r$extras$spec))
 chk("图形要素表存在", length(r$tables) == 1L)
 chk("要素表含 X/Y 轴",
     all(c("X 轴", "Y 轴") %in% vapply(r$tables[[1]]$rows, function(x) x[[1]], "")))
+chk("要素表读取到全部可见图层（geoms/X/Y 均合并）", {
+  rv <- function(key) {
+    rr <- Filter(function(row) identical(row[[1]], key), r$tables[[1]]$rows)
+    if (length(rr)) rr[[1]][[2]] else ""
+  }
+  grepl("point", rv("图形类型")) && grepl("smooth", rv("图形类型")) &&
+    grepl("wt", rv("X 轴")) && grepl("mpg", rv("Y 轴"))
+})
 chk("单元格全是字符串",
     all(vapply(r$tables[[1]]$rows,
                function(row) all(vapply(row, is.character, logical(1))), logical(1))))
@@ -96,6 +113,9 @@ js <- toJSON(r, auto_unbox = TRUE, null = "null", na = "null", digits = NA)
 chk("figures 序列化为数组", grepl('"figures":\\[', js))
 chk("notes 序列化为数组", grepl('"notes":\\[', js))
 chk("tables 序列化为数组", grepl('"tables":\\[', js))
+chk("extras.geoms 序列化为数组（多元素）", grepl('"geoms":\\["point","smooth"\\]', js))
+chk("JSON 重新解析后校验仍通过",
+    identical(gg_contract_validate(fromJSON(js, simplifyVector = FALSE)), character(0)))
 chk("code 中的换行未破坏 JSON", nchar(js) > 200)
 
 # ---- 反向用例：没有图必须拒绝 ----

@@ -139,8 +139,14 @@ export const statsPaired = (source, prep, y, group) =>
 export const formatCode = (code) => post('/api/code/format', { code })
 // 一键完整脚本：数据准备 + 绘图代码 + 依赖清单头（后端组装，与可复现包 figure.R 同源）
 export const exportFullScript = (spec, code) => post('/api/script/export', { spec, code }, T_HEAVY)
-export const rawRender = (code, spec, { width = 800, height = 500, dpi = 150 } = {}) =>
-  post('/api/rawrender', { code, spec, width, height, dpi }, T_HEAVY)
+// pinId（可选）：图库「代码图」条目的快照 id。非空时后端用该条目保存的数据快照
+// 作为 df（而非按当前 spec 解析数据），避免重载/切换数据集后画错数据。
+// 省略或空串 = 旧的正常 raw render 行为。
+export const rawRender = (code, spec, { width = 800, height = 500, dpi = 150 } = {}, pinId = '') => {
+  const body = { code, spec, width, height, dpi }
+  if (pinId) body.pinId = String(pinId)
+  return post('/api/rawrender', body, T_HEAVY)
+}
 
 // code 非空时按代码导出（代码图）；否则按 spec 导出
 export const exportPlot = async (spec, { width = 1600, height = 1000, dpi = 300, format = 'png', code = '' } = {}) => {

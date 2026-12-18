@@ -15,13 +15,40 @@ DATA_DRIVER_PKGS <- c("RSQLite", "readxl", "haven", "arrow",
          sprintf("%04x", as.integer(stats::runif(1, 1, 65535))))
 }
 
+.import_unlink_path <- function(path) {
+  if (is.character(path) && length(path) == 1L && !is.na(path) && nzchar(path)) {
+    unlink(path)
+  }
+  invisible(NULL)
+}
+
+.import_drop_session <- function(token) {
+  key <- as.character(token)[1]
+  if (is.na(key)) return(invisible(FALSE))
+  s <- IMPORT_STATE$sessions[[key]]
+  if (is.null(s)) return(invisible(FALSE))
+  IMPORT_STATE$sessions[[key]] <- NULL
+  .import_unlink_path(s$path)
+  invisible(TRUE)
+}
+
+# 取消/关闭导入向导时释放临时文件；API 可调用 import_cancel()，过期会话也会在 prune 时清理
+import_cancel <- function(token) .import_drop_session(token)
+
 .import_prune <- function() {
   keep <- list()
   now <- Sys.time()
-  for (s in IMPORT_STATE$sessions) {
-    if (as.numeric(difftime(now, s$created, units = "hours")) < 4) keep[[length(keep) + 1]] <- s
+  for (key in names(IMPORT_STATE$sessions)) {
+    s <- IMPORT_STATE$sessions[[key]]
+    expired <- as.numeric(difftime(now, s$created, units = "hours")) >= 4
+    if (expired) {
+      .import_unlink_path(s$path)
+    } else {
+      keep[[key]] <- s
+    }
   }
   IMPORT_STATE$sessions <- keep
+  invisible(NULL)
 }
 
 import_upload <- function(name, ext, data_base64, dir = NULL) {
@@ -47,6 +74,7 @@ import_upload <- function(name, ext, data_base64, dir = NULL) {
 }
 
 import_session <- function(token) {
+  .import_prune()
   s <- IMPORT_STATE$sessions[[as.character(token)[1]]]
   if (is.null(s)) stop("导入会话不存在或已过期，请重新选择文件")
   s
@@ -212,7 +240,10 @@ import_commit_file <- function(token, opts = list(), label = NULL) {
   origin <- list(kind = "file", file = s$name, ext = s$ext,
                  importedAt = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ"))
   id <- DataStore$add(df, label %||% tools::file_path_sans_ext(s$name), origin = origin)
-  list(id = id, info = DataStore$info(id), columns = import_columns(df))
+  res <- list(id = id, info = DataStore$info(id), columns = import_columns(df))
+  # 成功落库后释放上传临时文件，避免 100MB 级文件留到进程退出
+  .import_drop_session(token)
+  res
 }
 
 ## ---- SQLite ---------------------------------------------------------------
@@ -252,16 +283,21 @@ import_commit_file <- function(token, opts = list(), label = NULL) {
 import_commit_sqlite <- function(token, table, label = NULL, limit = 1000000L) {
   s <- import_session(token)
   con <- .import_sqlite_con(s)
-  on.exit(try(DBI::dbDisconnect(con), silent = TRUE), add = TRUE)
+  on.exit(if (!is.null(con)) try(DBI::dbDisconnect(con), silent = TRUE), add = TRUE)
   tb <- as.character(table)[1]
   if (!tb %in% DBI::dbListTables(con)) stop(sprintf("表不存在：%s", tb))
   df <- DBI::dbGetQuery(con, sprintf('SELECT * FROM "%s" LIMIT %d',
                                      gsub('"', '""', tb), as.integer(limit)))
+  # Windows 上打开的文件无法删除：先关闭连接，成功入库后再清理临时文件
+  try(DBI::dbDisconnect(con), silent = TRUE)
+  con <- NULL
   df <- ggspec_with_rid(df)
   origin <- list(kind = "sqlite", file = s$name, table = tb,
                  importedAt = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ"))
   id <- DataStore$add(df, label %||% tb, origin = origin)
-  list(id = id, info = DataStore$info(id), columns = import_columns(df))
+  res <- list(id = id, info = DataStore$info(id), columns = import_columns(df))
+  .import_drop_session(token)
+  res
 }
 
 import_drivers <- function() {

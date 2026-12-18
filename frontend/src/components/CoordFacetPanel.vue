@@ -21,7 +21,8 @@ function setCoordParam(name, v) {
   const params = { ...coord.value.params }
   if (v === null) delete params[name]
   else params[name] = v
-  spec.setCoord({ params })
+  // 连续输入坐标范围等合并为一步撤销
+  spec.setCoord({ params }, `param:${name}`)
 }
 
 const facet = computed(() => spec.spec.facet || { type: '', vars: [], rows: [], cols: [], params: {} })
@@ -33,14 +34,14 @@ function setFacetType(t) {
   if (!t) spec.setFacet(null)
   else spec.setFacet({ type: t, vars: [], rows: [], cols: [], params: {} })
 }
-function patchFacet(patch) {
-  spec.setFacet({ ...JSON.parse(JSON.stringify(facet.value)), ...patch })
+function patchFacet(patch, key = '') {
+  spec.setFacet({ ...JSON.parse(JSON.stringify(facet.value)), ...patch }, key)
 }
 function setFacetParam(name, v) {
   const params = { ...facet.value.params }
   if (v === null) delete params[name]
   else params[name] = v
-  patchFacet({ params })
+  patchFacet({ params }, `facetParam:${name}`)
 }
 </script>
 

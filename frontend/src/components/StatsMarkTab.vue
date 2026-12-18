@@ -65,18 +65,33 @@ watch(() => JSON.stringify((spec.spec.layers || []).map(l => [l.params?.outliers
   })
 watch(() => props.active, (v) => { if (v) loadSigPlan() })
 
+// 取指定分组对的 p：有 pairwise 列表时只认精确命中，绝不用整体 omnibus p 顶替；
+// 无 pairwise 列表时，仅单组/两组比较（且无更多组证据）才可保守复用整体 p。
+function pairPValue(pair, tr) {
+  if (!tr) return undefined
+  const key = pair && typeof pair === 'object'
+    ? `${pair.group1}||${pair.group2}` : String(pair || '')
+  const [g1, g2] = key.split('||')
+  const pairs = Array.isArray(tr.pairs) ? tr.pairs : []
+  if (pairs.length) {
+    const hit = pairs.find(x =>
+      (String(x.group1) === g1 && String(x.group2) === g2) ||
+      (String(x.group1) === g2 && String(x.group2) === g1))
+    return hit ? hit.p : undefined
+  }
+  const groups = Array.isArray(tr.groups) ? tr.groups : []
+  if (!groups.length || groups.length <= 2) return tr.p ?? null
+  return undefined
+}
 function labelFor(pair) {
   if (sigLabelMode.value === 'custom') return sigCustomLabel.value || '*'
-  const [g1, g2] = String(pair || '').split('||')
-  const hit = (props.testResult?.pairs || []).find(x =>
-    (String(x.group1) === g1 && String(x.group2) === g2) ||
-    (String(x.group1) === g2 && String(x.group2) === g1))
-  const p = hit ? hit.p : props.testResult?.p
+  const p = pairPValue(pair, props.testResult)
   if (sigLabelMode.value === 'p') {
     if (p === null || p === undefined) return 'p = ?'
-    return p < 0.0001 ? 'p < 0.0001' : `p = ${Number(p).toFixed(4)}`
+    return Number(p) < 0.0001 ? 'p < 0.0001' : `p = ${Number(p).toFixed(4)}`
   }
-  // stars：优先用两两比较的 p；没有则退回整体检验 p（缺失 p 显示 n.s.）
+  // stars：只显示该对可用的 p；无匹配对/无 p 显示 n.s.
+  if (p === null || p === undefined) return 'n.s.'
   return stars(p) || 'n.s.'
 }
 
@@ -84,13 +99,15 @@ function labelFor(pair) {
 watch(sigKind, (k) => {
   const marks = spec.spec.sigMarks || []
   if (!marks.length) return
+  spec.recordEdit('sigMark.kind')
   marks.forEach(m => { m.kind = k })
   spec.renderNow()
 })
 // 切换「标签内容」后，已添加的标注同步更新（之前只对新加的生效）
-watch([sigLabelMode, sigCustomLabel, () => props.testResult], () => {
+watch([sigLabelMode, sigCustomLabel, () => props.testResult], ([mode, custom], [oldMode, oldCustom]) => {
   const marks = spec.spec.sigMarks || []
   if (!marks.length) return
+  if (mode !== oldMode || custom !== oldCustom) spec.recordEdit('sigMark.label')
   marks.forEach(m => { m.label = labelFor(`${m.group1}||${m.group2}`) })
   spec.renderNow()
 })
@@ -126,7 +143,7 @@ function autoAll() {
   for (const p of pairs) {
     spec.addSigMark({
       kind: sigKind.value, group1: p.group1, group2: p.group2,
-      label: labelFor(p), yPos: Number((start + step * n).toFixed(3))
+      label: labelFor(`${p.group1}||${p.group2}`), yPos: Number((start + step * n).toFixed(3))
     })
     n++
   }
@@ -137,7 +154,12 @@ function autoAll() {
 function resetY() {
   const start = sigPlan_.value?.yStart ?? 0
   const step = sigPlan_.value?.yStep ?? 1
-  ;(spec.spec.sigMarks || []).forEach((m, i) => spec.setSigMark(i, { yPos: Number((start + step * i).toFixed(3)) }))
+  spec.beginHistoryGroup()
+  try {
+    ;(spec.spec.sigMarks || []).forEach((m, i) => spec.setSigMark(i, { yPos: Number((start + step * i).toFixed(3)) }))
+  } finally {
+    spec.endHistoryGroup()
+  }
   spec.renderNow()
 }
 </script>
@@ -198,7 +220,8 @@ function resetY() {
         </div>
         <div class="gg-scroll mark-list">
           <div v-for="(m, i) in sigMarks" :key="i" class="mark-row">
-            <el-select v-model="m.kind" size="small" style="width:78px"
+            <el-select :model-value="m.kind" size="small" style="width:78px"
+              @update:model-value="(v) => { spec.recordEdit('sigMark.kind'); m.kind = v }"
               @change="spec.renderNow()">
               <el-option value="bracket" label="括号" />
               <el-option value="text" label="文字" />
@@ -206,7 +229,8 @@ function resetY() {
             <span class="mk-g gg-mono">{{ m.group1 || '—' }}</span>
             <span class="mk-vs">vs</span>
             <span class="mk-g gg-mono">{{ m.group2 || '—' }}</span>
-            <el-input v-model="m.label" size="small" class="mk-label" placeholder="*"
+            <el-input :model-value="m.label" size="small" class="mk-label" placeholder="*"
+              @update:model-value="(v) => { spec.recordEdit('sigMark.label'); m.label = v }"
               @change="spec.renderNow()" />
             <el-input-number :model-value="m.yPos" size="small" :step="0.1" :controls="false"
               class="mk-y" placeholder="y"

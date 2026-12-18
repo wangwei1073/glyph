@@ -5,12 +5,29 @@
 Pins <- local({
   .pins <- list()
   .file <- NULL
+  # 高水位：已分配过的最大编号。删掉最高编号后也不能回退复用，
+  # 否则新条目会继承旧条目的缩略图/数据快照（P2-3）。
+  .next <- 0L
+
+  .pins_dir <- function() {
+    if (is.null(.file)) NULL else file.path(dirname(.file), "pins")
+  }
+  .counter_file <- function() {
+    d <- .pins_dir()
+    if (is.null(d)) NULL else file.path(d, ".next_id")
+  }
 
   .save <- function() {
     if (is.null(.file)) return()
     txt <- jsonlite::toJSON(unname(.pins), auto_unbox = TRUE, pretty = TRUE,
                             null = "null", na = "null", digits = NA)
     write_file_atomic(txt, .file)
+  }
+  .save_counter <- function() {
+    cf <- .counter_file()
+    if (is.null(cf)) return(invisible(FALSE))
+    tryCatch(write_file_atomic(as.character(.next), cf),
+             error = function(e) FALSE, warning = function(w) FALSE)
   }
 
   .load <- function() {
@@ -24,22 +41,70 @@ Pins <- local({
     }
   }
 
+  # 旧版本删除条目时不清文件：孤儿 P*.png / P*.rds 也算用过的编号
+  .scan_files_max <- function() {
+    m <- 0L
+    if (is.null(.file)) return(m)
+    # 同时看 pins/ 子目录与工作区根目录（兼容迁移前的旧布局）
+    for (d in unique(c(.pins_dir(), dirname(.file)))) {
+      if (is.null(d) || is.na(d) || !nzchar(d) || !dir.exists(d)) next
+      fs <- list.files(d, pattern = "^P[0-9]+\\.(png|rds)$")
+      for (f in fs) {
+        k <- suppressWarnings(as.integer(sub("^P([0-9]+)\\..*$", "\\1", f)))
+        if (!is.na(k) && k > m) m <- k
+      }
+    }
+    m
+  }
+  .max_used <- function() {
+    m <- .scan_files_max()
+    for (x in names(.pins)) {
+      k <- suppressWarnings(as.integer(sub("^P", "", x)))
+      if (!is.na(k) && k > m) m <- k
+    }
+    m
+  }
+  .next_id <- function() {
+    n <- max(as.integer(.next), .max_used(), 0L, na.rm = TRUE) + 1L
+    .next <<- as.integer(n)
+    .save_counter()
+    sprintf("P%d", n)
+  }
+  # 只允许删除 pins 目录内的文件；id 已在调用处限定 ^P[0-9]+$
+  .unlink_artifact <- function(path) {
+    d <- .pins_dir()
+    if (is.null(d) || is.null(path) || !nzchar(path)) return(invisible(FALSE))
+    base <- normalizePath(d, winslash = "/", mustWork = FALSE)
+    target <- normalizePath(path, winslash = "/", mustWork = FALSE)
+    if (!startsWith(target, paste0(base, "/"))) return(invisible(FALSE))
+    unlink(target)
+    invisible(TRUE)
+  }
+
   list(
     bind = function(file) {
       .file <<- file
       # 先清空内存：切换到另一个（可能为空的）工作区时，
       # .load() 在文件不存在时会直接返回，不清空就会残留上一个工作区的条目。
       .pins <<- list()
+      .next <<- 0L
       dir.create(dirname(file), showWarnings = FALSE, recursive = TRUE)
       # 缩略图/快照子目录（见 data_path / thumb_path）
       dir.create(file.path(dirname(file), "pins"), showWarnings = FALSE, recursive = TRUE)
+      cf <- .counter_file()
+      if (file.exists(cf)) {
+        n0 <- suppressWarnings(as.integer(trimws(readLines(cf, warn = FALSE)[1])))
+        if (!is.na(n0) && n0 > .next) .next <<- as.integer(n0)
+      }
       .load()
+      .next <<- as.integer(max(.next, .max_used()))
+      .save_counter()
+      invisible(TRUE)
     },
     add = function(spec_json, label = NULL, project = NULL) {
-      n <- length(.pins) + 1L
-      # id 永不复用（重启后继续编号）
-      n <- max(n, .pins_max_n() + 1L)
-      id <- sprintf("P%d", n)
+      # id 永不复用（删除后与重启后继续编号）
+      id <- .next_id()
+      n <- as.integer(sub("^P", "", id))
       .pins[[id]] <<- list(
         id = id,
         label = (label %||% paste0("图", n)),
@@ -55,8 +120,16 @@ Pins <- local({
       id
     },
     remove = function(id) {
-      .pins[[id]] <<- NULL
-      .save()
+      id <- as.character(id)[1]
+      # 非法 id 不得触发任何 unlink
+      if (is.na(id) || !grepl("^P[0-9]+$", id)) return(invisible(FALSE))
+      existed <- !is.null(.pins[[id]])
+      if (existed) .pins[[id]] <<- NULL
+      # 文件随条目一起删除，避免孤儿缩略图被继续提供或被新条目继承
+      .unlink_artifact(file.path(.pins_dir(), paste0(id, ".png")))
+      .unlink_artifact(file.path(.pins_dir(), paste0(id, ".rds")))
+      if (existed) .save()
+      invisible(existed)
     },
     # 覆盖更新已有条目的绘图规格（标签保持不变）
     # 返回 TRUE 表示更新成功；条目不存在返回 FALSE（调用方决定回退策略）
@@ -83,8 +156,8 @@ Pins <- local({
       TRUE
     },
     add_code = function(label, code, packages, data, renderOpts, project = NULL) {
-      n <- max(length(.pins) + 1L, .pins_max_n() + 1L)
-      id <- sprintf("P%d", n)
+      id <- .next_id()
+      n <- as.integer(sub("^P", "", id))
       .pins[[id]] <<- list(
         id = id, type = "code",
         label = (label %||% paste0("代码图 ", n)),
@@ -132,15 +205,6 @@ Pins <- local({
   )
 })
 
-.pins_max_n <- function() {
-  ids <- names(Pins$list_full())
-  m <- 0
-  for (x in ids) {
-    k <- suppressWarnings(as.integer(sub("^P", "", x)))
-    if (!is.na(k) && k > m) m <- k
-  }
-  m
-}
 # 内部辅助：直接访问原始列表
 Pins$list_full <- local({
   get_env <- environment(Pins$get)

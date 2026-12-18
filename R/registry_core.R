@@ -328,7 +328,9 @@ SCALE_AES_PREFIXES <- c("x", "y", "colour", "color", "fill", "alpha", "size",
   for (nm in names(fm)) {
     if (nm == "...") next
     # 默认值类型：能强烈提示控件类型（logical→开关、numeric→数字）
-    dv <- tryCatch(eval(fm[[nm]]), error = function(e) NULL)
+    # 主题函数的默认值里可能有 par() 之类的调用；直接 eval 会打开默认 pdf 设备，
+    # 在工作目录留下 Rplots.pdf（非交互式 R 的副作用）。用临时图形设备包裹后求值。
+    dv <- .ggspec_with_dummy_device(tryCatch(eval(fm[[nm]]), error = function(e) NULL))
     is_bool <- (is.logical(dv) && length(dv) == 1) || nm %in% bool_names
     is_num  <- is.numeric(dv) && length(dv) == 1
     w <- switch(nm,

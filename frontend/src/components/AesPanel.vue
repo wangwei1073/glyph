@@ -66,6 +66,9 @@ function isExpr(name) {
 function exprVal(name) {
   return isExpr(name) ? curValue(name).expr : ''
 }
+function setLayerFlag(name, ev) {
+  spec.setLayerFlag(spec.selectedLayer, name, ev === '' ? undefined : ev === 'true')
+}
 
 const kindWidget = (kind) => {
   switch (kind) {
@@ -167,7 +170,7 @@ watch(() => spec.selectedLayer, () => { afterStatHint.value = ''; mode.value = {
       <label>inherit.aes</label>
       <el-select :model-value="spec.curLayer.inheritAes === undefined ? '' : String(spec.curLayer.inheritAes)"
         size="small" style="width:120px" placeholder="默认"
-        @update:model-value="spec.spec.layers[spec.selectedLayer].inheritAes = $event === '' ? undefined : $event === 'true'">
+        @update:model-value="setLayerFlag('inheritAes', $event)">
         <el-option value="" label="默认 (TRUE)" />
         <el-option value="true" label="TRUE" />
         <el-option value="false" label="FALSE" />
@@ -177,7 +180,7 @@ watch(() => spec.selectedLayer, () => { afterStatHint.value = ''; mode.value = {
       <label>show.legend</label>
       <el-select :model-value="spec.curLayer.showLegend === undefined ? '' : String(spec.curLayer.showLegend)"
         size="small" style="width:120px" placeholder="默认"
-        @update:model-value="spec.spec.layers[spec.selectedLayer].showLegend = $event === '' ? undefined : $event === 'true'">
+        @update:model-value="setLayerFlag('showLegend', $event)">
         <el-option value="" label="默认" />
         <el-option value="true" label="TRUE" />
         <el-option value="false" label="FALSE" />

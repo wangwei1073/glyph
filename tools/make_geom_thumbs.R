@@ -1,6 +1,13 @@
 #!/usr/bin/env Rscript
 # 生成 geom 示意图（96×72 PNG）→ frontend/public/geom-thumbs/
-# 用法（项目根目录）: Rscript tools/make_geom_thumbs.R
+# 用法（项目根目录）: Rscript tools/make_geom_thumbs.R [--placeholders]
+#
+# 安全行为：
+#   - 所有图先渲染到临时目录，只有成功且为有效 PNG 的图才会复制到
+#     frontend/public/geom-thumbs/；失败项不会覆盖已入库的缩略图。
+#   - 默认不为 SKIP / 失败的 geom 生成占位图，已有占位图原样保留。
+#     显式传 --placeholders 才会为它们生成占位图（仍会写入并覆盖对应文件）。
+#   - 任一 geom 渲染/发布失败时退出码为 1（即使传了 --placeholders）。
 #
 # 思路：给每个 geom 配一份「最小的合适映射」+ 合成数据，走与界面完全相同的
 # spec → 代码 → 渲染 管线出图，因此示意图和用户实际点出来的图形一致。
@@ -15,8 +22,13 @@ suppressPackageStartupMessages(library(ggplot2))
 META <- meta_build_lookup(ggspec_build_meta())
 STATE <- list(data_store = DataStore, pin_store = Pins, edit_store = EditStore,
               raw_data = NULL, plot_dir = tempfile())
+ARGS <- commandArgs(trailingOnly = TRUE)
+PLACEHOLDERS <- "--placeholders" %in% ARGS
 out_dir <- file.path("frontend", "public", "geom-thumbs")
 dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+# 先渲染到临时目录，最后只发布成功的 PNG，避免失败/缺包时把 tracked 缩略图覆盖成占位图
+render_dir <- tempfile("glyph-geom-thumbs-")
+dir.create(render_dir, recursive = TRUE)
 
 # ---- 合成数据 ---------------------------------------------------------------
 set.seed(7)
@@ -600,16 +612,37 @@ make_named_fallback <- function(key, path) {
   file.copy(rf$path, path, overwrite = TRUE)
   unlink(rf$path)
 }
-# ---- 批量渲染 ---------------------------------------------------------------
-make_placeholder(file.path(out_dir, "_placeholder.png"))
+# ---- 批量渲染（全部先写到临时目录）--------------------------------------------
+is_png <- function(path) {
+  tryCatch({
+    if (!file.exists(path) || isTRUE(file.info(path)$size <= 0)) return(FALSE)
+    con <- file(path, "rb")
+    on.exit(close(con), add = TRUE)
+    sig <- readBin(con, "raw", n = 8L)
+    length(sig) == 8L && identical(as.integer(sig), c(137L, 80L, 78L, 71L, 13L, 10L, 26L, 10L))
+  }, error = function(e) FALSE)
+}
 
-ok <- 0L; fail <- 0L
+ok <- 0L; skipped <- 0L; fail <- 0L
+if (PLACEHOLDERS) {
+  ph <- file.path(render_dir, "_placeholder.png")
+  ph_ok <- tryCatch({ make_placeholder(ph); is_png(ph) },
+                    error = function(e) { cat(sprintf("  [占位失败] _placeholder: %s\n", conditionMessage(e))); FALSE })
+  if (!isTRUE(ph_ok)) fail <- fail + 1L
+}
 for (g in META$geoms) {
   key <- g$name
-  dst <- file.path(out_dir, paste0(key, ".png"))
+  dst <- file.path(render_dir, paste0(key, ".png"))
   if (key %in% SKIP || (is.null(T[[key]]) && is.null(GG_SIDE_THUMBS[[key]]))) {
-    make_named_fallback(key, dst)
-    cat(sprintf("  [占位] %s\n", key))
+    skipped <- skipped + 1L
+    if (PLACEHOLDERS) {
+      fb <- tryCatch({ make_named_fallback(key, dst); is_png(dst) },
+                     error = function(e) { cat(sprintf("  [占位失败] %s: %s\n", key, conditionMessage(e))); FALSE })
+      if (isTRUE(fb)) cat(sprintf("  [占位] %s\n", key)) else fail <- fail + 1L
+    } else {
+      # 默认不重写 SKIP 项：已入库的占位缩略图原样保留
+      cat(sprintf("  [跳过] %s（保留已有缩略图）\n", key))
+    }
     next
   }
   res <- tryCatch({
@@ -626,11 +659,43 @@ for (g in META$geoms) {
       ggspec_render_file(gen$eval_code, pick_data(key),
                          width = 192, height = 144, dpi = 96, format = "png")
     }
-    file.copy(rf$path, dst, overwrite = TRUE)
+    if (!is_png(rf$path)) stop("渲染输出不是有效 PNG")
+    if (!isTRUE(file.copy(rf$path, dst, overwrite = TRUE)) || !is_png(dst)) stop("复制到临时目录失败")
     unlink(rf$path)
     TRUE
   }, error = function(e) { cat(sprintf("  [失败] %s: %s\n", key, conditionMessage(e))); FALSE })
-  if (isTRUE(res)) ok <- ok + 1L else { fail <- fail + 1L; make_named_fallback(key, dst) }
+  if (isTRUE(res)) ok <- ok + 1L else {
+    fail <- fail + 1L
+    if (PLACEHOLDERS) {
+      fb <- tryCatch({ make_named_fallback(key, dst); is_png(dst) },
+                     error = function(e) { cat(sprintf("  [占位失败] %s: %s\n", key, conditionMessage(e))); FALSE })
+      if (!isTRUE(fb)) cat(sprintf("  [占位失败] %s\n", key))
+    }
+  }
 }
 
-cat(sprintf("\n生成完成: %d 张示意图 / %d 失败 -> %s\n", ok, fail, normalizePath(out_dir)))
+# ---- 发布：只复制临时目录里生成的有效 PNG（失败项不会触碰已入库缩略图）---------
+published <- 0L
+rendered <- list.files(render_dir, pattern = "\\.png$", full.names = TRUE)
+for (f in rendered) {
+  target <- file.path(out_dir, basename(f))
+  if (is_png(f) && isTRUE(file.copy(f, target, overwrite = TRUE)) && is_png(target)) {
+    published <- published + 1L
+  } else {
+    fail <- fail + 1L
+    cat(sprintf("  [发布失败] %s\n", basename(f)))
+  }
+}
+
+cat(sprintf("\n生成完成: %d 张成功 / %d 张跳过 / %d 张失败；发布 %d 张 -> %s\n",
+            ok, skipped, fail, published, normalizePath(out_dir)))
+if (!PLACEHOLDERS) cat("  （默认不生成占位图：SKIP/失败项保留已入库缩略图）\n")
+# 发布阶段结束，清理临时渲染目录（无论成功或后面 quit 非零）
+unlink(render_dir, recursive = TRUE, force = TRUE)
+if (fail > 0L) {
+  cat(sprintf("错误: %d 项渲染或发布失败；已入库缩略图中对应项未被覆盖。\n", fail))
+  if (!PLACEHOLDERS) {
+    cat("  如需为跳过/失败项生成并发布命名占位图，请显式重跑: Rscript tools/make_geom_thumbs.R --placeholders\n")
+  }
+  quit(status = 1L, save = "no")
+}

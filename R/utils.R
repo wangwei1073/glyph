@@ -60,6 +60,29 @@ r_string <- function(s) {
   paste0('"', s, '"')
 }
 
+## 非语法列名安全输出 -----------------------------------------------------------
+## 反引号标识符：用于 aes() 列映射、data.frame() 参数名等必须写符号的位置。
+r_backtick <- function(nm) {
+  s <- as.character(nm)[1]
+  if (is.na(s)) s <- "NA"
+  s <- gsub("\\", "\\\\", s, fixed = TRUE)
+  s <- gsub("`", "\\`", s, fixed = TRUE)
+  paste0("`", s, "`")
+}
+
+## 数据框列访问代码：df[["col name"]]（任意列名都有效，且不会部分匹配）
+.df_col <- function(df_name, nm) {
+  sprintf("%s[[%s]]", df_name, r_string(nm))
+}
+
+## 数值字面量：17 位有效数字保证 round-trip，避免离群值边界被 6 位截断
+.num_literal <- function(x) {
+  x <- as.numeric(x)
+  if (length(x) != 1L || is.na(x)) return("NA")
+  if (!is.finite(x)) return(if (x > 0) "Inf" else "-Inf")
+  sprintf("%.17g", x)
+}
+
 ## 原子写文件：先写临时文件再改名，避免进程中断留下半个 JSON
 write_file_atomic <- function(text, file) {
   tmp <- paste0(file, ".tmp", as.integer(stats::runif(1, 1, 1e6)))
@@ -174,4 +197,3 @@ clamp_px <- function(v, def, lo, hi) {
   if (is.na(v)) v <- as.integer(def)
   max(as.integer(lo), min(v, as.integer(hi)))
 }
-

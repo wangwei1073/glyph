@@ -94,6 +94,19 @@
 }
 
 ## ---- 代码生成 ---------------------------------------------------------------
+# 按 marks 的原始顺序为每个标注预计算唯一 y 坐标：
+# 显式 yPos 优先，否则用 pos$start + pos$step * (index - 1)。
+# y 轴范围与括号/文字图层都必须使用这同一个向量，避免混合 kind 时各自从 1 编号而重叠。
+.ggspec_sig_mark_ys <- function(marks, pos) {
+  if (!length(marks)) return(numeric(0))
+  vapply(seq_along(marks), function(i) {
+    y <- marks[[i]]$yPos
+    if (is.null(y) || !length(y)) return(as.numeric(pos$start + pos$step * (i - 1)))
+    y1 <- suppressWarnings(as.numeric(y)[1])
+    if (length(y1) == 0 || is.na(y1)) as.numeric(pos$start + pos$step * (i - 1)) else as.numeric(y1)
+  }, numeric(1))
+}
+
 # 输出若干 ggplot 附加语句（字符串向量）
 .ggspec_sig_lines <- function(spec, marks, d = NULL) {
   marks <- marks %||% list()
@@ -101,12 +114,13 @@
   y_col <- .ggspec_sig_y_column(spec)
   x_col <- .ggspec_sig_x_column(spec)
   pos <- .ggspec_sig_positions(d, y_col, length(marks), spec = spec, x_col = x_col)
+  ys <- .ggspec_sig_mark_ys(marks, pos)
 
-  marks_lines <- .ggspec_sig_mark_lines(spec, marks, d, pos)
+  marks_lines <- .ggspec_sig_mark_lines(spec, marks, d, pos, ys = ys)
 
   # 关键：标注 y 若超出面板范围，几何体会被画到绘图区外，进而挤压标题区。
   # 因此把所有标注都纳入 y 轴范围，并在最高标注之上再留 4% 余量。
-  expand <- .ggspec_sig_y_limit(d, y_col, marks, pos, spec = spec, x_col = x_col)
+  expand <- .ggspec_sig_y_limit(d, y_col, marks, pos, spec = spec, x_col = x_col, ys = ys)
   if (is.null(expand)) return(marks_lines)
   c(expand, marks_lines)
 }
@@ -114,20 +128,14 @@
 # 生成 y 轴范围语句，使标注完整落在绘图区内
 # 注意：必须与 .ggspec_sig_mark_lines 使用同一套 y 推算规则（无 yPos 时按 start/step 递增），
 # 否则上限会算小、把高位标注裁掉（曾出现第 3 条括号被裁的问题）。
-.ggspec_sig_y_limit <- function(d, y_col, marks, pos, spec = NULL, x_col = NULL) {
+.ggspec_sig_y_limit <- function(d, y_col, marks, pos, spec = NULL, x_col = NULL,
+                                ys = NULL) {
   if (is.null(d) || is.null(y_col) || !y_col %in% names(d)) return(NULL)
   rng <- .ggspec_sig_visible_range(d, y_col, spec, x_col)
   if (is.null(rng) || !all(is.finite(rng))) return(NULL)
 
-  # 与图层生成一致的 y 序列：显式 yPos 优先，缺失则按序号递增
-  ys <- vapply(seq_along(marks), function(i) {
-    y <- marks[[i]]$yPos
-    if (is.null(y) || is.na(suppressWarnings(as.numeric(y)))) {
-      pos$start + pos$step * (i - 1)
-    } else {
-      as.numeric(y)
-    }
-  }, numeric(1))
+  # 与图层生成使用同一个按原始顺序预计算的 y 序列
+  if (is.null(ys)) ys <- .ggspec_sig_mark_ys(marks, pos)
   if (!length(ys)) ys <- pos$start
 
   top <- max(c(rng[2], max(ys)))
@@ -141,11 +149,15 @@
 }
 
 # 只生成标注图层本身（不含 y 轴范围）
-.ggspec_sig_mark_lines <- function(spec, marks, d, pos) {
+.ggspec_sig_mark_lines <- function(spec, marks, d, pos, ys = NULL) {
   lines <- character(0)
+  if (is.null(ys)) ys <- .ggspec_sig_mark_ys(marks, pos)
   # 分组：bracket 类走 ggsignif，text 类走 ggpubr / annotate
-  brackets <- Filter(function(m) identical(m$kind %||% "", "bracket"), marks)
-  texts <- Filter(function(m) !identical(m$kind %||% "", "bracket"), marks)
+  is_bracket <- vapply(marks, function(m) identical(m$kind %||% "", "bracket"), logical(1))
+  brackets <- marks[is_bracket]
+  texts <- marks[!is_bracket]
+  bracket_ys <- ys[is_bracket]
+  text_ys <- ys[!is_bracket]
 
   if (length(brackets)) {
     if (.ggspec_has_pkg("ggsignif")) {
@@ -154,19 +166,17 @@
                r_string(as.character(m$group2 %||% "")), ")")
       }, character(1))
       ann <- vapply(brackets, function(m) r_string(as.character(m$label %||% "*")), character(1))
-      ys <- vapply(seq_along(brackets), function(i) {
-        y <- brackets[[i]]$yPos
-        if (is.null(y) || is.na(suppressWarnings(as.numeric(y)))) y <- pos$start + pos$step * (i - 1)
-        format(as.numeric(y), trim = TRUE)
+      y_chr <- vapply(seq_along(brackets), function(i) {
+        format(as.numeric(bracket_ys[i]), trim = TRUE)
       }, character(1))
       lines <- c(lines, sprintf(
         "ggsignif::geom_signif(comparisons = list(%s), annotations = c(%s), y_position = c(%s), tip_length = 0.015, vjust = -0.35, textsize = 3.4)",
-        paste(cmp, collapse = ", "), paste(ann, collapse = ", "), paste(ys, collapse = ", ")))
+        paste(cmp, collapse = ", "), paste(ann, collapse = ", "), paste(y_chr, collapse = ", ")))
     } else {
       # 无 ggsignif：退化为文字标注
       for (i in seq_along(brackets)) {
         m <- brackets[[i]]
-        y <- m$yPos %||% (pos$start + pos$step * (i - 1))
+        y <- bracket_ys[i]
         xm <- as.character(m$group2 %||% m$group1 %||% "")
         lines <- c(lines, sprintf(
           "annotate(\"text\", x = %s, y = %s, label = %s, vjust = 0, size = 3.4)",
@@ -182,9 +192,7 @@
       g1 <- vapply(texts, function(m) r_string(as.character(m$group1 %||% "")), character(1))
       g2 <- vapply(texts, function(m) r_string(as.character(m$group2 %||% "")), character(1))
       yv <- vapply(seq_along(texts), function(i) {
-        y <- texts[[i]]$yPos
-        if (is.null(y) || is.na(suppressWarnings(as.numeric(y)))) y <- pos$start + pos$step * (i - 1)
-        format(as.numeric(y), trim = TRUE)
+        format(as.numeric(text_ys[i]), trim = TRUE)
       }, character(1))
       lab <- vapply(texts, function(m) r_string(as.character(m$label %||% "")), character(1))
       # label 直接内联（不走 p 的格式化），保证显示与用户设定一致
@@ -195,7 +203,7 @@
     } else {
       for (i in seq_along(texts)) {
         m <- texts[[i]]
-        y <- m$yPos %||% (pos$start + pos$step * (i - 1))
+        y <- text_ys[i]
         xm <- as.character(m$group2 %||% m$group1 %||% "")
         lines <- c(lines, sprintf(
           "annotate(\"text\", x = %s, y = %s, label = %s, vjust = 0, size = 3.4)",

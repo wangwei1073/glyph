@@ -20,6 +20,22 @@
   .ggspec_t1_stats()[[1]]
 }
 
+# 每个分析变量的显式 gtsummary 类型：
+# 数值列（含 1–9 个不同整数的评分/计数）一律 continuous；
+# 因子/字符/逻辑列才是 categorical。
+.ggspec_table1_types <- function(sub, vars) {
+  out <- list()
+  for (v in vars) {
+    x <- sub[[v]]
+    if (is.factor(x) || is.character(x) || is.logical(x)) {
+      out[[v]] <- "categorical"
+    } else if (is.numeric(x) && !inherits(x, c("Date", "POSIXt"))) {
+      out[[v]] <- "continuous"
+    }
+  }
+  out
+}
+
 ## ---- 清洗 gtsummary 表头 ----------------------------------------------------
 # gtsummary 的表头含 markdown（**bold**）与换行符，转成干净文本
 .ggspec_clean_cell <- function(x) {
@@ -56,9 +72,15 @@
   if (!length(vars)) stop("没有可汇总的变量")
 
   if (nzchar(by) && !by %in% names(d)) stop(sprintf("分组变量不存在: %s", by))
+  missing_by <- if (nzchar(by)) sum(is.na(d[[by]])) else 0L
 
   # 只保留参与分析的列，并去掉全缺失的列
   sub <- d[, c(vars, if (nzchar(by)) by else NULL), drop = FALSE]
+  # 分组时先排除 by 缺失的行：分组统计、p 值、合计列与 n 都基于同一分析集
+  if (nzchar(by)) {
+    sub <- sub[!is.na(sub[[by]]), , drop = FALSE]
+    if (!nrow(sub)) stop("分组变量全部缺失，无法生成基线表")
+  }
   keep <- vapply(sub, function(x) any(!is.na(x)), logical(1))
   # 分组列即使有缺失也保留（下方会给出缺失数提示）
   if (nzchar(by)) keep[[by]] <- TRUE
@@ -66,23 +88,18 @@
   vars <- intersect(vars, names(sub))
   if (!length(vars)) stop("所选变量全部为空")
 
-  # 逻辑变量与两水平字符变量按分类处理
+  # 仅逻辑/字符变量按分类处理；数值分析变量保持 numeric（不被低基数强制转因子）
   for (v in vars) {
     x <- sub[[v]]
-    if (is.logical(x) || (is.character(x) && length(unique(x[!is.na(x)])) <= 10)) {
-      sub[[v]] <- factor(as.character(x))
-    } else if (is.numeric(x) && length(unique(x[!is.na(x)])) <= 5 &&
-               all(abs(x - round(x)) < 1e-9, na.rm = TRUE)) {
-      # 取值很少的整数（如 0/1 分组）按分类处理
-      sub[[v]] <- factor(as.character(x))
-    }
+    if (is.character(x) || is.logical(x)) sub[[v]] <- factor(x)
   }
 
   use_gts <- .ggspec_has_pkg("gtsummary")
 
   if (use_gts) {
     res <- tryCatch(
-      .ggspec_table1_gtsummary(sub, vars, by, st, addP, includeOverall, digits),
+      .ggspec_table1_gtsummary(sub, vars, by, st, addP, includeOverall, digits,
+                               missing_by = missing_by),
       error = function(e) e)
     if (!inherits(res, "error")) return(res)
     # gtsummary 失败则退化到 base R
@@ -90,11 +107,19 @@
   } else {
     warning_note <- "未安装 gtsummary，使用 base R 实现"
   }
-  .ggspec_table1_base(sub, vars, by, st, addP, includeOverall, digits, warning_note)
+  .ggspec_table1_base(sub, vars, by, st, addP, includeOverall, digits, warning_note,
+                      missing_by = missing_by)
 }
 
 ## ---- gtsummary 实现 ---------------------------------------------------------
-.ggspec_table1_gtsummary <- function(sub, vars, by, st, addP, includeOverall, digits) {
+.ggspec_table1_gtsummary <- function(sub, vars, by, st, addP, includeOverall, digits,
+                                     missing_by = 0L) {
+  if (nzchar(by)) {
+    missing_by <- max(as.integer(missing_by), sum(is.na(sub[[by]])))
+    sub <- sub[!is.na(sub[[by]]), , drop = FALSE]
+    if (!nrow(sub)) stop("分组变量全部缺失，无法生成基线表")
+  }
+  types <- .ggspec_table1_types(sub, vars)
   # 版本差异：include 用 all_of() 包一层可兼容各版本 tidyselect；
   # missing 的合法取值为 "ifany" / "no" / "always"（不是 if_any）
   args <- list(data = sub, include = vars)
@@ -108,6 +133,7 @@
     gtsummary::all_categorical() ~ 0
   )
   args$missing <- "ifany"
+  if (length(types)) args$type <- types
 
   tb <- tryCatch(do.call(gtsummary::tbl_summary, args), error = function(e) e)
   if (inherits(tb, "error")) stop(conditionMessage(tb))
@@ -143,7 +169,10 @@
   if (nzchar(by)) {
     byv <- sub[[by]]
     notes <- c(notes, sprintf("按「%s」分组（%d 个水平，%d 行缺失）",
-                              by, length(unique(byv[!is.na(byv)])), sum(is.na(byv))))
+                              by, length(unique(byv[!is.na(byv)])), missing_by))
+    if (missing_by > 0) {
+      notes <- c(notes, sprintf("分组缺失的 %d 行已排除（不计入分组、p 值与合计）", missing_by))
+    }
   }
   notes <- c(notes,
              sprintf("连续变量：%s；分类变量：n (%%)", st$label),
@@ -167,14 +196,27 @@
     groups = as.list(if (nzchar(by)) unique(as.character(sub[[by]][!is.na(sub[[by]])])) else character(0)),
     notes = as.list(notes),
     warnings = as.list(if (is.null(p_error)) character(0) else p_error),
-    code = paste(.ggspec_table1_code(vars, by, st, addP, includeOverall, digits), collapse = "\n")
+    code = paste(.ggspec_table1_code(vars, by, st, addP, includeOverall, digits,
+                                     types = types), collapse = "\n")
   )
 }
 
 ## ---- base R 后备实现 --------------------------------------------------------
-.ggspec_table1_base <- function(sub, vars, by, st, addP, includeOverall, digits, note) {
+.ggspec_table1_base <- function(sub, vars, by, st, addP, includeOverall, digits, note,
+                                missing_by = 0L) {
   grouped <- nzchar(by)
-  grp_levels <- if (grouped) unique(as.character(sub[[by]][!is.na(sub[[by]])])) else character(0)
+  if (grouped) {
+    missing_by <- max(as.integer(missing_by), sum(is.na(sub[[by]])))
+    sub <- sub[!is.na(sub[[by]]), , drop = FALSE]
+    if (!nrow(sub)) stop("分组变量全部缺失，无法生成基线表")
+  }
+  grp_levels <- if (grouped) unique(as.character(sub[[by]])) else character(0)
+  # 直接调用 base 引擎时也保证字符/逻辑列按分类汇总
+  for (v in intersect(vars, names(sub))) {
+    x <- sub[[v]]
+    if (is.character(x) || is.logical(x)) sub[[v]] <- factor(x)
+  }
+  types <- .ggspec_table1_types(sub, vars)
 
   fmt_num <- function(x, nd) {
     if (!is.finite(x)) return("—")
@@ -252,6 +294,9 @@
   notes <- c(note,
              sprintf("连续变量：%s；分类变量：n (%%)", st$label),
              "缺失值不参与统计")
+  if (grouped && missing_by > 0) {
+    notes <- c(notes, sprintf("分组缺失的 %d 行已排除（不计入分组、p 值与合计）", missing_by))
+  }
   if (isTRUE(addP) && grouped) {
     notes <- c(notes, "p 值：两组连续用 t 检验、多组用方差分析；分类用卡方（期望频数 <5 时用 Fisher）")
   }
@@ -268,12 +313,14 @@
     groups = as.list(grp_levels),
     notes = as.list(notes),
     warnings = list(),
-    code = paste(.ggspec_table1_code(vars, by, st, addP, includeOverall, digits), collapse = "\n")
+    code = paste(.ggspec_table1_code(vars, by, st, addP, includeOverall, digits,
+                                     types = types), collapse = "\n")
   )
 }
 
 ## ---- 可复现代码 -------------------------------------------------------------
-.ggspec_table1_code <- function(vars, by, st, addP, includeOverall, digits) {
+.ggspec_table1_code <- function(vars, by, st, addP, includeOverall, digits,
+                                types = NULL) {
   v <- paste(r_string(vars), collapse = ", ")
   lines <- character(0)
   if (.ggspec_has_pkg("gtsummary")) {
@@ -282,7 +329,16 @@
     lines <- c(lines, sprintf("tbl <- gtsummary::tbl_summary(df, include = c(%s)%s,", v, by_arg))
     lines <- c(lines, sprintf("  statistic = list(gtsummary::all_continuous() ~ %s,", r_string(st$cont)))
     lines <- c(lines, "                   gtsummary::all_categorical() ~ \"{n} ({p}%)\"),")
-    lines <- c(lines, sprintf("  digits = list(gtsummary::all_continuous() ~ %dL))", digits))
+    lines <- c(lines, sprintf("  digits = list(gtsummary::all_continuous() ~ %dL,", digits))
+    lines <- c(lines, "                   gtsummary::all_categorical() ~ 0L),")
+    if (!is.null(types) && length(types)) {
+      type_names <- names(types)
+      type_vals <- vapply(types, function(z) as.character(z)[1], character(1))
+      lines <- c(lines, sprintf("  type = stats::setNames(list(%s), c(%s)),",
+                                paste(vapply(type_vals, r_string, character(1)), collapse = ", "),
+                                paste(vapply(type_names, r_string, character(1)), collapse = ", ")))
+    }
+    lines <- c(lines, "  missing = \"ifany\")")
     if (isTRUE(addP) && nzchar(by)) {
       lines <- c(lines,
         "if (requireNamespace(\"stringr\", quietly = TRUE)) {",

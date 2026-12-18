@@ -67,13 +67,22 @@ const t1Digits = ref(2)
 const t1Result = ref(null)
 
 // ---- 列探测（打开抽屉或数据/加工变化时刷新各页签的列清单）----
+let refreshSeq = 0
 async function refreshColumns() {
   if (!hasSource.value) {
+    refreshSeq++
     numericCols.value = []; groupCols.value = []; catCols.value = []
     vars.value = []; groupBy.value = []; methods.value = []
+    testY.value = ''; testX.value = ''; testGroup.value = ''
+    regY.value = ''; regXs.value = []
+    t1Vars.value = []; t1By.value = ''
     descResult.value = null; testResult.value = null
+    regResult.value = null; t1Result.value = null
+    loading.value = false
+    error.value = ''
     return
   }
+  const token = ++refreshSeq
   loading.value = true
   error.value = ''
   try {
@@ -81,6 +90,7 @@ async function refreshColumns() {
       statsColumns(source.value, prep.value),
       statsSuggest(source.value, prep.value).catch(() => ({ methods: [], roles: {} }))
     ])
+    if (token !== refreshSeq) return
     numericCols.value = cols.numeric || []
     groupCols.value = cols.groupable || []
     catCols.value = (sug.roles && sug.roles.categorical) || []
@@ -90,26 +100,44 @@ async function refreshColumns() {
     groupBy.value = groupBy.value.filter(v => groupCols.value.includes(v))
     if (!vars.value.length && numericCols.value.length) vars.value = [numericCols.value[0]]
 
-    // 检验变量槽位：失效则清空
+    // 检验变量槽位：失效则清空；Y 与分组变量必须是不同列
     if (testY.value && !numericCols.value.includes(testY.value) && !catCols.value.includes(testY.value)) testY.value = ''
     if (testX.value && !numericCols.value.includes(testX.value)) testX.value = ''
     if (testGroup.value && !groupCols.value.includes(testGroup.value)) testGroup.value = ''
-    if (!testY.value && numericCols.value.length) testY.value = numericCols.value[0]
-    if (!testGroup.value && groupCols.value.length) testGroup.value = groupCols.value[0]
+    if (testY.value && testGroup.value && testY.value === testGroup.value) testGroup.value = ''
+    if (!testY.value && numericCols.value.length) {
+      testY.value = numericCols.value.find(v => v !== testGroup.value) || numericCols.value[0]
+    }
+    if (testGroup.value && (testGroup.value === testY.value || !groupCols.value.includes(testGroup.value))) {
+      testGroup.value = ''
+    }
+    if (!testGroup.value && groupCols.value.length) {
+      testGroup.value = groupCols.value.find(v => v !== testY.value) || ''
+    }
   } catch (e) {
+    if (token !== refreshSeq) return
     error.value = e.message
   } finally {
-    loading.value = false
+    if (token === refreshSeq) loading.value = false
   }
 }
 
 let timer = null
+function clearStatResults() {
+  descResult.value = null
+  testResult.value = null
+  regResult.value = null
+  t1Result.value = null
+}
 // 只在抽屉打开时才请求：此前 immediate:true 让「从未打开过的抽屉」也在开机与每次映射
 // 变化时打后端。key 用整个 prep 序列化，覆盖 types/text/outliers/fillna/dropna/dedup
 // （旧 key 漏了这些字段，做过相应加工后统计列会停留在旧状态）
 watch(() => `${data.srcKey}|${JSON.stringify(prep.value)}`,
-  () => {
+  (nv, ov) => {
+    // 数据源或准备步骤变化后旧结果全部失效（回归/基线表同样不能继续展示）
+    if (ov !== undefined && nv !== ov) clearStatResults()
     if (!ui.statsOpen) return
+    if (!hasSource.value) { clearTimeout(timer); refreshColumns(); return }
     clearTimeout(timer); timer = setTimeout(refreshColumns, 400)
   },
   { immediate: true })
@@ -129,20 +157,26 @@ async function makeErrorbar() {
     // 多变量时柱与误差条都按 variable 着色并 dodge 对齐；单变量直接居中
     const layersPos = res.nVars > 1
       ? { type: 'dodge', params: {} } : { type: '', params: {} }
-    // 柱层：均值；多变量按 variable 着色，单变量分组时按组着色
-    spec.addLayer('col')
-    const i = spec.spec.layers.length - 1
-    spec.spec.layers[i].aes = { x: { map: res.xSuggest }, y: { map: 'mean' }, fill: { map: res.fillSuggest } }
-    spec.spec.layers[i].position = { ...layersPos }
-    // 误差条层：CI 上下界；多变量时 group=variable 保证与柱对齐 dodge
-    spec.addLayer('errorbar')
-    const j = spec.spec.layers.length - 1
-    const errAes = { x: { map: res.xSuggest }, ymin: { map: 'lower' }, ymax: { map: 'upper' } }
-    if (res.nVars > 1) errAes.group = { map: 'variable' }
-    spec.spec.layers[j].aes = errAes
-    spec.spec.layers[j].position = { ...layersPos }
-    // 两层的数据源切换为聚合数据集；列面板同步到聚合列
-    spec.setSource({ type: 'user', id: res.id })
+    // 一次用户动作（两层 + 换源）合并为一步撤销；setSource 会记录并清理旧列绑定 prep
+    spec.beginHistoryGroup()
+    try {
+      // 柱层：均值；多变量按 variable 着色，单变量分组时按组着色
+      spec.addLayer('col')
+      const i = spec.spec.layers.length - 1
+      spec.spec.layers[i].aes = { x: { map: res.xSuggest }, y: { map: 'mean' }, fill: { map: res.fillSuggest } }
+      spec.spec.layers[i].position = { ...layersPos }
+      // 误差条层：CI 上下界；多变量时 group=variable 保证与柱对齐 dodge
+      spec.addLayer('errorbar')
+      const j = spec.spec.layers.length - 1
+      const errAes = { x: { map: res.xSuggest }, ymin: { map: 'lower' }, ymax: { map: 'upper' } }
+      if (res.nVars > 1) errAes.group = { map: 'variable' }
+      spec.spec.layers[j].aes = errAes
+      spec.spec.layers[j].position = { ...layersPos }
+      // 两层的数据源切换为聚合数据集；列面板同步到聚合列
+      spec.setSource({ type: 'user', id: res.id })
+    } finally {
+      spec.endHistoryGroup()
+    }
     await data.select(`user:${res.id}`)
     spec.renderNow()
     ElMessage.success(`已生成误差条图层（均值 ${res.errLabel}，数据集「${res.info?.label || res.id}」）`)
@@ -162,16 +196,21 @@ async function makePairedLines() {
   try {
     const res = await statsPaired(source.value, prep.value, testY.value, testGroup.value)
     if (!res.ok) throw new Error(res.error || '生成失败')
-    // 配线层：同一 id 连成一条灰线（个体轨迹）
-    spec.addLayer('line')
-    const i = spec.spec.layers.length - 1
-    spec.spec.layers[i].aes = { x: { map: 'variable' }, y: { map: 'value' }, group: { map: 'id' } }
-    spec.spec.layers[i].aesParams = { colour: 'grey55', linewidth: 0.7 }
-    // 散点层：按前后着色
-    spec.addLayer('point')
-    const j = spec.spec.layers.length - 1
-    spec.spec.layers[j].aes = { x: { map: 'variable' }, y: { map: 'value' }, colour: { map: 'variable' } }
-    spec.setSource({ type: 'user', id: res.id })
+    spec.beginHistoryGroup()
+    try {
+      // 配线层：同一 id 连成一条灰线（个体轨迹）
+      spec.addLayer('line')
+      const i = spec.spec.layers.length - 1
+      spec.spec.layers[i].aes = { x: { map: 'variable' }, y: { map: 'value' }, group: { map: 'id' } }
+      spec.spec.layers[i].aesParams = { colour: 'grey55', linewidth: 0.7 }
+      // 散点层：按前后着色
+      spec.addLayer('point')
+      const j = spec.spec.layers.length - 1
+      spec.spec.layers[j].aes = { x: { map: 'variable' }, y: { map: 'value' }, colour: { map: 'variable' } }
+      spec.setSource({ type: 'user', id: res.id })
+    } finally {
+      spec.endHistoryGroup()
+    }
     await data.select(`user:${res.id}`)   // 列面板同步到配对长表列
     spec.renderNow()
     ElMessage.success(`已生成配对线图层（${res.n} 对，${res.level1} → ${res.level2}）`)
@@ -203,23 +242,29 @@ function applyIdea(idea) {
       idea = { ...idea, addLayer: null }
     }
   }
-  spec.addLayer(idea.geom || 'point')
-  const i = spec.spec.layers.length - 1
-  // 覆盖 guessAes 推测的映射
-  spec.spec.layers[i].aes = JSON.parse(JSON.stringify(idea.aes || {}))
-  if (idea.stat) spec.spec.layers[i].stat = idea.stat
-  if (idea.position) spec.spec.layers[i].position = JSON.parse(JSON.stringify(idea.position))
-  // 需要叠加图层（拟合线）时一并加上
-  if (idea.addLayer) {
-    spec.addLayer(idea.addLayer.geom)
-    const j = spec.spec.layers.length - 1
-    spec.spec.layers[j].aes = JSON.parse(JSON.stringify(idea.addLayer.aes || {}))
-    if (idea.addLayer.params) spec.spec.layers[j].params = { ...idea.addLayer.params }
-  }
-  // 有分类 fill 映射时挂上默认 Prism 配色，否则箱线图是空心黑白的
-  if (idea.aes?.fill?.map) {
-    spec.syncDefaultPalette('fill')
-    spec.syncDefaultPalette('colour')
+  // 一次「应用建议」包含层与直接字段写入，合并成一步撤销
+  spec.beginHistoryGroup()
+  try {
+    spec.addLayer(idea.geom || 'point')
+    const i = spec.spec.layers.length - 1
+    // 覆盖 guessAes 推测的映射
+    spec.spec.layers[i].aes = JSON.parse(JSON.stringify(idea.aes || {}))
+    if (idea.stat) spec.spec.layers[i].stat = idea.stat
+    if (idea.position) spec.spec.layers[i].position = JSON.parse(JSON.stringify(idea.position))
+    // 需要叠加图层（拟合线）时一并加上
+    if (idea.addLayer) {
+      spec.addLayer(idea.addLayer.geom)
+      const j = spec.spec.layers.length - 1
+      spec.spec.layers[j].aes = JSON.parse(JSON.stringify(idea.addLayer.aes || {}))
+      if (idea.addLayer.params) spec.spec.layers[j].params = { ...idea.addLayer.params }
+    }
+    // 有分类 fill 映射时挂上默认 Prism 配色，否则箱线图是空心黑白的
+    if (idea.aes?.fill?.map) {
+      spec.syncDefaultPalette('fill')
+      spec.syncDefaultPalette('colour')
+    }
+  } finally {
+    spec.endHistoryGroup()
   }
   spec.renderNow()
   ElMessage.success(`已应用：${idea.title}`)

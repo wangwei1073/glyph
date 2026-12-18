@@ -108,7 +108,8 @@ ref4 <- summary(stats::lm(y ~ factor(g) + x, data = d4))
 chk("分类自变量：识别为因子", "g" %in% unlist(r4$factorVars))
 chk("分类自变量：系数数量 = 4（截距 + 2 个哑变量 + x）", nrow(r4$coefs) == 4)
 chk("分类自变量：系数一致", near(r4$coefs$estimate, ref4$coefficients[, 1], 1e-3))
-chk("分类自变量：代码含 factor()", grepl("factor(df$g)", r4$code, fixed = TRUE))
+chk("分类自变量：代码含 factor() 且显式保留水平",
+    grepl('factor(df$g, levels = c("A", "B", "C"))', r4$code, fixed = TRUE))
 chk("分类自变量：代码可执行", !inherits(run_code(r4$code, d4), "error"))
 
 # ============================================================

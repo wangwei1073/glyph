@@ -13,20 +13,16 @@ const meta = useMetaStore()
 const spec = useSpecStore()
 
 const state = computed(() => spec.spec.theme.elements[props.element] ?? null)
-const setState = (val) => {
+// key 为 null：离散动作（blank 切换）单独成步；传 key：连续调字号/颜色等合并为一步
+const setState = (val, key = null) => {
   const els = { ...spec.spec.theme.elements }
   if (val === null) delete els[props.element]
   else els[props.element] = val
-  spec.setTheme({ elements: els })
+  spec.setTheme({ elements: els }, key === null ? '' : `element:${props.element}:${key}`)
 }
 const isBlank = computed(() => !!(state.value && state.value.blank))
 const curProps = computed(() => (state.value && !state.value.blank ? (state.value.props || {}) : {}))
 
-function ensureText() {
-  if (!state.value || state.value.blank || !state.value.props) {
-    setState(state.value && state.value.props ? state.value : { type: 'text', props: {} })
-  }
-}
 function toggleBlank(on) {
   if (!on) {
     if (state.value && state.value.props && Object.keys(state.value.props).length) {
@@ -35,23 +31,24 @@ function toggleBlank(on) {
   } else setState({ blank: true })
 }
 function setProp(name, v) {
-  ensureText()
-  const p = { ...state.value.props }
+  // 不先单独写一次「空白文本元素」：把类型/属性合并为一次写入，一步撤销回到编辑前
+  const cur = state.value
+  const p = { ...((cur && !cur.blank && cur.props) || {}) }
   if (v === null || v === '' || v === undefined) delete p[name]
   else p[name] = v
-  if (Object.keys(p).length) setState({ type: 'text', props: p })
-  else setState(null)
+  if (Object.keys(p).length) setState({ type: 'text', props: p }, `prop:${name}`)
+  else setState(null, `prop:${name}`)
 }
 function setMargin(k, v) {
-  ensureText()
-  const p = { ...state.value.props }
+  const cur = state.value
+  const p = { ...((cur && !cur.blank && cur.props) || {}) }
   const m = { ...(p.margin || {}) }
   if (v === null || v === undefined) delete m[k]
   else m[k] = v
   if (Object.keys(m).length) p.margin = m
   else delete p.margin
-  if (Object.keys(p).length) setState({ type: 'text', props: p })
-  else setState(null)
+  if (Object.keys(p).length) setState({ type: 'text', props: p }, `margin:${k}`)
+  else setState(null, `margin:${k}`)
 }
 
 const schema = computed(() => {

@@ -59,11 +59,18 @@
                       if (p > 0.05) "方差齐" else "方差不齐，建议 Welch 或非参数"))
 }
 
-# 配对 t 检验：需先对齐成「成对」的两列
+# 配对 t 检验：按原行序逐位置配对（第 k 个观测配成一对）。
+# 不截断不等的组大小；不完整对（任一侧缺失）整对删除。
 .stats_paired_series <- function(a, b) {
-  k <- min(length(a), length(b))
+  if (length(a) != length(b)) {
+    stop(sprintf("配对检验要求两个水平的观测数一致（%d vs %d），无法逐位置配对；请检查行序或改用独立样本检验",
+                 length(a), length(b)))
+  }
+  ok <- !is.na(a) & !is.na(b)
+  k <- sum(ok)
   if (k < 2) stop("配对检验需要至少 2 对完整观测")
-  list(a = a[seq_len(k)], b = b[seq_len(k)], k = k)
+  list(a = a[ok], b = b[ok], k = k, diff = b[ok] - a[ok],
+       n_incomplete = length(a) - k)
 }
 .stats_cohen_d <- function(x, y) {
   x <- x[!is.na(x)]; y <- y[!is.na(y)]
@@ -85,19 +92,28 @@
   ss[1] / denom
 }
 
-# Cramér's V
+# Cramér's V：基于未校正的 Pearson χ²（2×2 不套 Yates 校正）
 .stats_cramers_v <- function(tab) {
-  chi <- tryCatch(suppressWarnings(stats::chisq.test(tab)), error = function(e) NULL)
+  chi <- tryCatch(suppressWarnings(stats::chisq.test(tab, correct = FALSE)),
+                  error = function(e) NULL)
   if (is.null(chi)) return(NA_real_)
   n <- sum(tab)
   if (n == 0) return(NA_real_)
   r <- nrow(tab); k <- ncol(tab)
   denom <- n * (min(r, k) - 1)
   if (!is.finite(denom) || denom <= 0) return(NA_real_)
-  sqrt(as.numeric(chi$statistic) / denom)
+  v <- sqrt(as.numeric(chi$statistic) / denom)
+  if (!length(v) || !is.finite(v[1])) NA_real_ else as.numeric(v[1])
 }
 
 ## ---- 结果组装 ---------------------------------------------------------------
+# 保证 JSON 字段是标量：numeric(0)/NULL 一律落成 NA，避免序列化成 []
+.stats_num1 <- function(x, default = NA_real_) {
+  if (is.null(x) || !length(x)) return(default)
+  v <- suppressWarnings(as.numeric(x[[1]]))
+  if (!length(v) || is.na(v)) default else v
+}
+
 .stats_result <- function(method, stat = NA_real_, df = NA_real_, p = NA_real_,
                           estimate = NA_real_, estimate_name = "", n = NA_integer_,
                           groups = character(0), notes = character(0), code = character(0),
@@ -105,12 +121,12 @@
   list(
     method = method$id %||% "",
     methodLabel = method$label %||% "",
-    statistic = stat,
-    df = df,
-    p = p,
-    estimate = estimate,
+    statistic = .stats_num1(stat),
+    df = .stats_num1(df),
+    p = .stats_num1(p),
+    estimate = .stats_num1(estimate),
     estimateName = estimate_name,
-    n = n,
+    n = as.integer(.stats_num1(n)),
     groups = as.list(groups),
     # vars 顺序约定：[被比较的数值/分类变量, 分组变量或第二个数值变量]
     # 前端「图表建议」依赖它来还原 x/y，不能省略
@@ -123,13 +139,14 @@
 }
 
 # 多组两两比较的 p 值（供图上标注按对取值）
+# 默认用 Holm 校正控制族错误率；返回的 p 已经是校正后的值。
 .stats_pairwise <- function(x, g, method = c("t", "wilcox")) {
   method <- match.arg(method)
   tab <- tryCatch({
     if (identical(method, "t")) {
-      stats::pairwise.t.test(x, g, p.adjust.method = "none", pool.sd = FALSE)$p.value
+      stats::pairwise.t.test(x, g, p.adjust.method = "holm", pool.sd = FALSE)$p.value
     } else {
-      suppressWarnings(stats::pairwise.wilcox.test(x, g, p.adjust.method = "none"))$p.value
+      suppressWarnings(stats::pairwise.wilcox.test(x, g, p.adjust.method = "holm"))$p.value
     }
   }, error = function(e) NULL)
   if (is.null(tab)) return(list())
@@ -144,6 +161,28 @@
   }
   out
 }
+
+# 小样本 r×c 列联表的 Monte Carlo 卡方 p 值。
+# 用固定种子保证结果可复现；计算后恢复全局 RNG 状态，不污染调用方。
+.stats_chisq_sim_seed <- 20261218L
+.stats_chisq_sim_B <- 10000L
+.stats_sim_chisq <- function(tab, B = .stats_chisq_sim_B,
+                             seed = .stats_chisq_sim_seed) {
+  had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  if (had_seed) old_seed <- get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+  on.exit({
+    if (had_seed) {
+      assign(".Random.seed", old_seed, envir = .GlobalEnv)
+    } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+      rm(".Random.seed", envir = .GlobalEnv)
+    }
+  }, add = TRUE)
+  set.seed(seed)
+  ct <- suppressWarnings(stats::chisq.test(tab, simulate.p.value = TRUE, B = B))
+  list(statistic = .stats_num1(ct$statistic), df = .stats_num1(ct$parameter),
+       p = .stats_num1(ct$p.value))
+}
+
 ## ---- 主入口 -----------------------------------------------------------------
 # 参数：
 #   y       : 数值列名（因变量）
@@ -161,6 +200,12 @@
   x <- as.character(x %||% "")
   group <- as.character(group %||% "")
   method <- as.character(method %||% "")
+  if (nzchar(group) && nzchar(y) && identical(y, group)) {
+    stop("数值变量与分组变量不能是同一列，请选择不同的变量")
+  }
+  if (!nzchar(group) && nzchar(x) && nzchar(y) && identical(x, y)) {
+    stop("相关分析的两个变量不能是同一列")
+  }
 
   is_num <- function(v) v %in% names(d) && .stats_is_numeric(d[[v]])
   is_grp <- function(v) v %in% names(d) && .stats_is_groupable(d[[v]])
@@ -177,10 +222,13 @@
       est_name <- "rho"
       # Spearman 的 $statistic 是 S（秩统计量），rho 在 $estimate 里
       stat_val <- as.numeric(ct$estimate)
+      # cor.test 的 Spearman 分支不提供 parameter；显式使用 NA 而不是 numeric(0)
+      df_val <- NA_real_
     } else {
       ct <- stats::cor.test(dx, dy, method = "pearson")
       est_name <- "r"
       stat_val <- as.numeric(ct$statistic)
+      df_val <- as.numeric(ct$parameter)
     }
     norm <- .stats_check_normality(dy)
     notes <- c(norm$note)
@@ -189,13 +237,68 @@
     }
     return(.stats_result(
       .stats_method_by_id(id) %||% list(id = id, label = "相关分析"),
-      stat = stat_val, df = as.numeric(ct$parameter), p = ct$p.value,
+      stat = stat_val, df = df_val, p = ct$p.value,
       estimate = as.numeric(ct$estimate), estimate_name = est_name, n = length(dy),
       groups = c(y, x), notes = notes, vars = c(y, x),
       code = c("# 相关分析",
                if (identical(est_name, "rho"))
                  sprintf("stats::cor.test(df$%s, df$%s, method = \"spearman\")", y, x)
                else sprintf("stats::cor.test(df$%s, df$%s, method = \"pearson\")", y, x))
+    ))
+  }
+
+  # ---- 配对 t 检验：必须在丢弃 y 缺失前按原行序配对 ----
+  # 分组缺失的行不参与；两水平观测数不等直接报错（不截断）；
+  # 第 k 个观测配成一对，任一侧 y 缺失则该对整对删除。
+  if (nzchar(group) && is_num(y) && is_grp(group) &&
+      identical(method, "t.test.paired")) {
+    m <- .stats_method_by_id("t.test.paired")
+    g_keep <- !is.na(d[[group]])
+    lv_raw <- unique(as.character(d[[group]][g_keep]))
+    if (length(lv_raw) != 2) stop("配对 t 检验要求恰好 2 组")
+    raw_y <- d[[y]][g_keep]
+    raw_g <- as.character(d[[group]])[g_keep]
+    a_raw <- raw_y[raw_g == lv_raw[1]]
+    b_raw <- raw_y[raw_g == lv_raw[2]]
+    if (length(a_raw) != length(b_raw)) {
+      stop(sprintf("配对 t 检验要求两个水平的观测数一致（%s: %d，%s: %d），无法逐位置配对；请检查行序或改用独立样本检验",
+                   lv_raw[1], length(a_raw), lv_raw[2], length(b_raw)))
+    }
+    ps <- .stats_paired_series(a_raw, b_raw)
+    k <- ps$k
+    diff <- ps$diff
+    sdd <- stats::sd(diff)
+    # 配对差值若是常量，t 检验无定义，给出明确提示
+    if (!is.finite(sdd) || sdd == 0) {
+      stop(sprintf("配对差值恒为常数（%d 对），配对 t 检验无定义；请检查分组是否为同一样本的重复测量",
+                   k))
+    }
+    tt <- stats::t.test(ps$a, ps$b, paired = TRUE)
+    d_z <- mean(diff) / sdd
+    norm_d <- .stats_check_normality(diff)
+    notes <- c(
+      norm_d$note,
+      sprintf("按原行序逐位置配对：%d 对完整观测（每水平 n=%d，总 n=%d）", k, k, 2L * k),
+      if (ps$n_incomplete > 0)
+        sprintf("任一侧缺失的不完整对整对删除：%d 对", ps$n_incomplete),
+      "配对 t 检验对差值做正态性检查（Shapiro-Wilk），不做方差齐性检验"
+    )
+    return(.stats_result(
+      m, stat = as.numeric(tt$statistic), df = as.numeric(tt$parameter),
+      p = tt$p.value, estimate = d_z, estimate_name = "Cohen's d_z",
+      n = 2L * k,
+      groups = c(sprintf("%s (n=%d)", lv_raw[1], k),
+                 sprintf("%s (n=%d)", lv_raw[2], k)),
+      notes = notes, vars = c(y, group),
+      extra = list(k = k, n_incomplete = ps$n_incomplete,
+                   difference = "second - first"),
+      code = c("# 配对 t 检验（按原行序逐位置配对；不完整对整对删除）",
+               sprintf("pair_g <- as.character(df$%s)", group),
+               sprintf("pair1 <- df$%s[!is.na(pair_g) & pair_g == %s]", y, r_string(lv_raw[1])),
+               sprintf("pair2 <- df$%s[!is.na(pair_g) & pair_g == %s]", y, r_string(lv_raw[2])),
+               "stopifnot(length(pair1) == length(pair2))",
+               "ok <- !is.na(pair1) & !is.na(pair2)",
+               "t.test(pair1[ok], pair2[ok], paired = TRUE)")
     ))
   }
 
@@ -214,33 +317,19 @@
     m <- .stats_method_by_id(id)
     if (is.null(m)) stop(sprintf("未知检验方法: %s", id))
 
-    if (identical(id, "t.test") || identical(id, "t.test.paired")) {
+    if (identical(id, "t.test")) {
       if (length(lv) != 2) stop("两样本 t 检验要求恰好 2 组")
       a <- groups_list[[1]]; b <- groups_list[[2]]
       if (length(a) < 2 || length(b) < 2) stop("每组的有效样本不足（< 2）")
-      if (identical(id, "t.test.paired")) {
-        ps <- .stats_paired_series(a, b)
-        k <- ps$k
-        # 配对差值若是常量，t 检验无定义，给出明确提示
-        if (stats::sd(ps$a - ps$b, na.rm = TRUE) == 0) {
-          stop(sprintf("配对差值恒为常数（%d 对），配对 t 检验无定义；请检查分组是否为同一样本的重复测量",
-                       k))
-        }
-        tt <- stats::t.test(ps$a, ps$b, paired = TRUE)
-        extra_note <- sprintf("按前 %d 对配对（组大小不等时截断）", k)
-      } else {
-        tt <- stats::t.test(a, b)
-        extra_note <- ""
-      }
+      tt <- stats::t.test(a, b)
       norm_a <- .stats_check_normality(a)
       norm_b <- .stats_check_normality(b)
       var_chk <- .stats_check_variance(list(a, b))
       notes <- c(norm_a$note, norm_b$note, var_chk$note)
-      if (nzchar(extra_note)) notes <- c(notes, extra_note)
       if (identical(norm_a$ok, FALSE) || identical(norm_b$ok, FALSE)) {
         notes <- c(notes, "提示：有组偏离正态，可考虑 Mann-Whitney（wilcox.test）")
       }
-      if (identical(var_chk$ok, FALSE) && !identical(id, "t.test.paired")) {
+      if (identical(var_chk$ok, FALSE)) {
         notes <- c(notes, "提示：方差不齐，已默认使用 Welch t 检验（R 的 t.test 默认）")
       }
       return(.stats_result(
@@ -282,6 +371,7 @@
         at <- summary(fit)[[1]]
         eta <- .stats_eta2(fit)
         notes <- c(.stats_check_variance(groups_list)$note)
+        notes <- c(notes, "两两比较 p 值已用 Holm 法做多重比较校正")
         # 各组正态性简查（组数过多时只看前 5 组，避免刷屏）
         for (g in head(lv, 5)) {
           nc <- .stats_check_normality(groups_list[[g]])
@@ -307,7 +397,8 @@
         groups = sprintf("%s (n=%d)", lv, vapply(groups_list, length, integer(1))),
         vars = c(y, group),
         pairs = .stats_pairwise(dy, factor(dg), "wilcox"),
-        notes = c("非参数检验，比较各组分布位置"),
+        notes = c("非参数检验，比较各组分布位置",
+                  "两两比较 p 值已用 Holm 法做多重比较校正"),
         code = c("# Kruskal-Wallis 检验",
                  sprintf("kruskal.test(%s ~ %s, data = df)", y, group))
       ))
@@ -325,27 +416,96 @@
     m <- .stats_method_by_id(id)
     if (is.null(m)) stop(sprintf("未知检验方法: %s", id))
     if (identical(id, "fisher.test")) {
-      ft <- stats::fisher.test(tab)
+      ft <- tryCatch(stats::fisher.test(tab), error = function(e) e)
+      if (inherits(ft, "error")) stop(sprintf("Fisher 精确检验失败: %s", conditionMessage(ft)))
+      ft_est <- suppressWarnings(as.numeric(ft$estimate))
+      has_or <- length(ft_est) == 1 && is.finite(ft_est[1])
+      fisher_notes <- c("Fisher 精确检验适用于小样本/稀疏列联表")
+      if (!has_or) fisher_notes <- c(fisher_notes, "r×c 列联表没有单一优势比，estimate 记为 NA")
       return(.stats_result(
         m, stat = NA_real_, df = NA_real_, p = ft$p.value,
-        estimate = as.numeric(ft$estimate), estimate_name = "odds ratio",
+        estimate = if (has_or) ft_est[1] else NA_real_,
+        estimate_name = "odds ratio",
         n = sum(tab), groups = c(y, group), vars = c(y, group),
-        notes = c("Fisher 精确检验适用于小样本/稀疏列联表"),
+        notes = fisher_notes,
+        extra = list(pMethod = "fisher.test", oddsRatio = has_or),
         code = c("# Fisher 精确检验",
                  sprintf("fisher.test(table(df$%s, df$%s))", y, group))
       ))
     }
+    if (!identical(id, "chisq.test")) {
+      stop(sprintf("方法 %s 不适用于「分类 + 分类」组合", id))
+    }
+    # 默认推断：期望频数全部 >= 5 时用 Pearson 卡方；
+    # 2×2 且期望频数 < 5 时改用 Fisher 精确检验；
+    # 更大列联表期望频数偏小时改用 Monte Carlo 模拟卡方 p 值。
     ct <- suppressWarnings(stats::chisq.test(tab))
-    warn <- any(ct$expected < 5)
-    notes <- c(sprintf("期望频数 < 5 的格子占比 %.0f%%", 100 * mean(ct$expected < 5)))
-    if (warn) notes <- c(notes, "提示：期望频数偏小，可考虑 Fisher 精确检验（fisher.test）")
-    return(.stats_result(
-      m, stat = as.numeric(ct$statistic), df = as.numeric(ct$parameter), p = ct$p.value,
-      estimate = .stats_cramers_v(tab), estimate_name = "Cramér's V",
+    expected <- ct$expected
+    warn <- any(expected < 5)
+    small_pct <- 100 * mean(expected < 5)
+    min_expected <- min(expected)
+    ct_unc <- suppressWarnings(stats::chisq.test(tab, correct = FALSE))
+    v_est <- .stats_cramers_v(tab)
+    p_method <- "chisq.test"
+    stat_val <- as.numeric(ct$statistic)
+    df_val <- as.numeric(ct$parameter)
+    p_val <- ct$p.value
+    notes <- c(sprintf("期望频数 < 5 的格子占比 %.0f%%（最小期望频数 %.2f）",
+                       small_pct, min_expected))
+    warn_txt <- ""
+    code <- c("# 卡方独立性检验",
+              sprintf("chisq.test(table(df$%s, df$%s))", y, group))
+    if (warn) {
+      is_2x2 <- identical(dim(tab), c(2L, 2L))
+      p_method <- if (is_2x2) "fisher.test" else "simulated.chisq"
+      if (is_2x2) {
+        ft <- tryCatch(stats::fisher.test(tab), error = function(e) e)
+        if (!inherits(ft, "error")) {
+          p_val <- .stats_num1(ft$p.value)
+          stat_val <- .stats_num1(ct_unc$statistic)
+          df_val <- .stats_num1(ct_unc$parameter)
+          warn_txt <- "期望频数 < 5：p 值已改用 Fisher 精确检验"
+          notes <- c(notes, sprintf("提示：%s（fisher.test）；统计量为未校正 Pearson χ²", warn_txt))
+          code <- c("# 卡方独立性检验（期望频数 < 5：p 值采用 Fisher 精确检验）",
+                    sprintf("tab <- table(df$%s, df$%s)", y, group),
+                    "fisher.test(tab)")
+        } else {
+          p_method <- "simulated.chisq"
+        }
+      }
+      if (identical(p_method, "simulated.chisq")) {
+        sim <- .stats_sim_chisq(tab)
+        stat_val <- sim$statistic
+        df_val <- sim$df
+        p_val <- sim$p
+        warn_txt <- sprintf("期望频数 < 5：p 值已改用 Monte Carlo 模拟卡方检验（B = %d）",
+                            .stats_chisq_sim_B)
+        notes <- c(notes, sprintf("提示：%s（固定种子 %d）；统计量为未校正 Pearson χ²",
+                                  warn_txt, .stats_chisq_sim_seed))
+        code <- c("# 卡方独立性检验（期望频数 < 5：p 值采用 Monte Carlo 模拟）",
+                  sprintf("tab <- table(df$%s, df$%s)", y, group),
+                  sprintf("set.seed(%dL)", .stats_chisq_sim_seed),
+                  sprintf("suppressWarnings(chisq.test(tab, simulate.p.value = TRUE, B = %d))",
+                          .stats_chisq_sim_B))
+      }
+    } else {
+      notes <- c(notes, "期望频数均 ≥ 5，p 值来自 Pearson 卡方检验")
+    }
+    res <- .stats_result(
+      m, stat = stat_val, df = df_val, p = p_val,
+      estimate = v_est, estimate_name = "Cramér's V",
       n = sum(tab), groups = c(y, group), notes = notes, vars = c(y, group),
-      code = c("# 卡方独立性检验",
-               sprintf("chisq.test(table(df$%s, df$%s))", y, group))
-    ))
+      extra = list(expected = expected, minExpected = min_expected,
+                   smallExpected = warn, pMethod = p_method,
+                   warning = warn_txt,
+                   statisticMethod = if (warn) "pearson.uncorrected" else "chisq.test.default"),
+      code = code
+    )
+    # 同时提供顶层字段，便于只读取轻量 result 的 UI / API 消费方展示警告与方法
+    res$pMethod <- p_method
+    res$expected <- expected
+    res$warnings <- as.list(if (nzchar(warn_txt)) warn_txt else character(0))
+    return(res)
   }
 
   stop("变量组合不受支持：请选择「数值 + 分组」、「分类 + 分类」或「数值 + 数值（相关）」")
@@ -361,14 +521,19 @@
   grp <- nm[vapply(nm, function(v) .stats_is_groupable(d[[v]]), logical(1))]
   grp_not_num <- setdiff(grp, num)
   methods <- list()
-  if (length(num) && length(grp_not_num)) {
+  if (length(num) && length(grp)) {
+    has_two_level_grp <- any(vapply(grp, function(v) {
+      length(unique(as.character(d[[v]][!is.na(d[[v]])]))) == 2L
+    }, logical(1)))
     methods <- c(methods, list(.stats_method_by_id("t.test"),
                                .stats_method_by_id("wilcox.test"),
+                               if (has_two_level_grp) .stats_method_by_id("t.test.paired"),
                                .stats_method_by_id("aov"),
                                .stats_method_by_id("kruskal.test")))
   }
   if (length(grp_not_num) >= 2) {
-    methods <- c(methods, list(.stats_method_by_id("fisher.test")))
+    methods <- c(methods, list(.stats_method_by_id("chisq.test"),
+                               .stats_method_by_id("fisher.test")))
   }
   if (length(num) >= 2) {
     methods <- c(methods, list(.stats_method_by_id("cor.test"),

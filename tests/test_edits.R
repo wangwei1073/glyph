@@ -54,8 +54,8 @@ cat(code, '
 ---
 ')
 stopifnot(grepl("\\.gg_rid <- seq_len", code))
-stopifnot(grepl('names\\(df\\)\\[names\\(df\\) == "hwy"\\] <- "hwy_new"', code, perl = TRUE))
-stopifnot(grepl('df\\$hwy\\[df\\$\\.gg_rid == 3\\] <- 41\\.5', code, perl = TRUE))
+stopifnot(grepl('names(df)[names(df) == "hwy"] <- "hwy_new"', code, fixed = TRUE))
+stopifnot(grepl('df[["hwy"]][df$.gg_rid == 3] <- 41.5', code, fixed = TRUE))
 stopifnot(grepl("\\.gg_rid != 9", code))
 p2 <- tryCatch(parse(text = gen$eval_code), error = function(e) e)
 stopifnot(!inherits(p2, "error"))

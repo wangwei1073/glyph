@@ -7,7 +7,7 @@ import { useDataStore, buildPrep } from './stores/data'
 import { useSpecStore } from './stores/spec'
 import { usePinStore } from './stores/pins'
 import { useUiStore } from './stores/ui'
-import { downloadBlob, snapshotData, getEdits, importEdits, pasteData, rawRender, setWorkspace, takePendingCode } from './api'
+import { downloadBlob, snapshotData, getEdits, importEdits, pasteData, setWorkspace, takePendingCode } from './api'
 import DataPanel from './components/DataPanel.vue'
 import Canvas from './components/Canvas.vue'
 import EditorTabs from './components/EditorTabs.vue'
@@ -57,7 +57,8 @@ function scheduleRender(fromSpec = false) {
   if (!spec.autoRender) return
   if (loadingProject) return
   // 代码图状态下忽略 spec 改动（设置仍会保存进 spec，只是不改画面）
-  if (fromSpec && spec.last && spec.last.renderedFromCode) return
+  // 判定用显式渲染意图 renderMode，不依赖 last 里可能残留的旧标志
+  if (fromSpec && spec.renderMode === 'code') return
   clearTimeout(debounceTimer)
   spec.renderQueued = true
   debounceTimer = setTimeout(() => {
@@ -107,7 +108,7 @@ async function restoreDraft() {
 }
 function discardDraft() {
   draftOffer.value = null
-  spec.clearDraft()
+  spec.discardDraft()
   ElMessage.info('草稿已丢弃')
 }
 
@@ -148,7 +149,11 @@ async function boot() {
     spec.renderNow()
     // 有未保存草稿（上次异常退出/误关）→ 顶部条提示，不自动覆盖当前空白项目
     const d = spec.readDraft()
-    if (d && !spec.spec.layers.length) draftOffer.value = d
+    if (d && !spec.hasContent) {
+      // 另存为「待决定」快照：横幅还在时的新编辑/自动保存不会覆盖或清掉它
+      spec.holdDraft(d)
+      draftOffer.value = d
+    }
   } catch (e) {
     ElMessage.error('后端服务不可用: ' + e.message)
   }
@@ -240,16 +245,16 @@ async function collectEmbeddedData() {
 
 async function saveProject() {
   const embedded = await collectEmbeddedData()
-  // mode 判定必须看 renderedFromCode：spec 模式渲染也会回填 last.code（后端生成的代码），
+  // mode 判定必须看显式渲染意图 renderMode：spec 模式渲染也会回填 last.code（后端生成的代码），
   // 只看 code 存在与否会把所有项目都存成 'code'，载入时走错分支
-  const isCodePlot = !!(spec.last && spec.last.renderedFromCode && spec.last.code)
+  const isCodePlot = spec.renderMode === 'code' && !!spec.codeSource
   const payload = {
     app: 'ggplotgui',
     format: PROJECT_FORMAT,
     savedAt: new Date().toISOString(),
     projectId: spec.projectId,
     mode: isCodePlot ? 'code' : 'spec',
-    code: (spec.last && spec.last.code) || null,
+    code: isCodePlot ? spec.codeSource : null,
     renderOpts: isCodePlot ? { ...spec.renderOpts } : null,
     spec: spec.spec,
     data: embedded
@@ -304,16 +309,12 @@ function loadProjectClick() {
       if (project.mode === 'code' && project.code) {
         spec.renderOpts = { ...spec.renderOpts, ...(project.renderOpts || {}) }
         spec.pendingCode = project.code
-        const rr = await rawRender(project.code, spec.spec, spec.renderOpts)
-        if (rr.ok) {
-          spec.last = { ok: true, pngUrl: rr.pngUrl || null, png: rr.png || null,
-            code: project.code, warnings: rr.warnings || [], messages: [], error: null,
-            elapsed: rr.elapsedMs || 0,
-            // 标记来源：否则后续的 resize/尺寸改动会按 spec 重渲染，把代码图顶掉
-            renderedFromCode: true }
+        // 统一走 store.runCode：设置显式代码模式意图、作废旧的在飞渲染、成功才写 last
+        const rr = await spec.runCode(project.code)
+        if (rr && rr.ok) {
           renderedCode = true
         } else {
-          ElMessage.warning('代码图渲染失败：' + (rr.error || '未知错误'))
+          ElMessage.warning('代码图渲染失败：' + ((rr && rr.error) || '未知错误'))
         }
       }
       spec.markSaved()   // 载入即视为当前内容与文件一致
@@ -341,7 +342,8 @@ async function clearCanvas() {
   } catch { return }
   spec.pushHistory()
   const keep = JSON.parse(JSON.stringify(spec.spec.data))
-  spec.reset()
+  // 保留历史：清空后仍可 Ctrl+Z 恢复（reset 默认会清空历史栈）
+  spec.reset({ keepHistory: true })
   spec.spec.data = keep
   spec.markSaved()
   ElMessage.success('画布已恢复空白（可 Ctrl+Z 撤销）')

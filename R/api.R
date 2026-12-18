@@ -47,6 +47,24 @@ MIME_MAP <- c(
   v %||% "application/octet-stream"
 }
 
+# 图库代码图的数据快照读取（P1-8）：仅接受 ^P[0-9]+$，缺失/读失败返回错误信息，
+# 由调用方决定回退（rawrender 回退到 spec 解析）还是保留原状态（缩略图）。
+.pin_snapshot_load <- function(pin_store, id) {
+  if (!is.character(id) || length(id) != 1L || is.na(id) || !grepl("^P[0-9]+$", id)) {
+    return(list(df = NULL, err = "图库条目编号不合法", found = FALSE))
+  }
+  dp <- tryCatch(pin_store$data_path(id), error = function(e) NULL)
+  if (is.null(dp) || !length(dp) || is.na(dp[1]) || !nzchar(dp[1]) || !file.exists(dp[1])) {
+    return(list(df = NULL, err = NULL, found = FALSE))
+  }
+  d <- tryCatch(readRDS(dp[1]), error = function(e) e)
+  if (inherits(d, "error")) {
+    return(list(df = NULL, err = paste0("数据快照读取失败: ", conditionMessage(d)),
+                found = TRUE))
+  }
+  list(df = d, err = NULL, found = TRUE)
+}
+
 .query_param <- function(req, key) {
   qs <- req$QUERY_STRING %||% ""
   parts <- strsplit(sub("^\\?", "", qs), "&", fixed = TRUE)[[1]]
@@ -696,7 +714,15 @@ ggspec_api_app <- function(state) {
     }
 
     if (path == "/api/data/delete" && method == "POST") {
-      state$data_store$remove(body$id %||% "")
+      # P1-6：只删除存在的用户数据 id（^u[0-9]+$）；非法/不存在的 id 绝不进 unlink
+      id <- as.character(body$id %||% "")[1]
+      if (is.na(id) || !grepl("^u[0-9]+$", id)) {
+        return(json_error("用户数据编号不合法", 400))
+      }
+      if (is.null(state$data_store$info(id))) {
+        return(json_error("数据不存在或已失效", 404))
+      }
+      state$data_store$remove(id)
       return(json_response(list(ok = TRUE)))
     }
 
@@ -757,24 +783,69 @@ ggspec_api_app <- function(state) {
       if (inherits(out, "error")) return(json_error(conditionMessage(out), 400))
       return(json_response(list(ok = TRUE, code = out)))
     }
+    ## ---- MedSuite 结果契约（P1-12）：出图结果 -> ResultSchema v1 ----
+    if (path == "/api/contract" && method == "POST") {
+      title <- as.character(unlist(body$title %||% "", use.names = FALSE))
+      title <- if (length(title)) title[1] else ""
+      files <- as.character(unlist(body$files %||% list(), use.names = FALSE))
+      code <- paste(as.character(unlist(body$code %||% "", use.names = FALSE)), collapse = "\n")
+      spec <- body$spec %||% NULL
+      if (is.character(spec) && length(spec) == 1L) {
+        spec <- tryCatch(jsonlite::fromJSON(spec, simplifyVector = FALSE),
+                         error = function(e) e)
+        if (inherits(spec, "error")) return(json_error("spec 解析失败", 400))
+      } else if (!is.null(spec) && !is.list(spec)) {
+        return(json_error("spec 必须是对象或 JSON 字符串", 400))
+      }
+      snap <- body$snap %||% NULL
+      geoms <- as.character(unlist(body$geoms %||% character(0), use.names = FALSE))
+      notes <- as.character(unlist(body$notes %||% character(0), use.names = FALSE))
+      res <- tryCatch(
+        gg_contract_result(title = title, files = files, code = code, spec = spec,
+                           snap = snap, geoms = geoms, notes = notes),
+        error = function(e) e)
+      if (inherits(res, "error")) return(json_error(conditionMessage(res), 400))
+      issues <- tryCatch(gg_contract_validate(res, strict = FALSE), error = function(e) e)
+      if (inherits(issues, "error")) return(json_error(conditionMessage(issues), 500))
+      return(json_response(list(ok = TRUE, result = res, issues = as.list(issues))))
+    }
     if (path == "/api/rawrender" && method == "POST") {
       code <- body$code %||% ""
       spec <- body$spec %||% list()
-      rr <- tryCatch(list(df = ggspec_resolve_data(spec, state), err = NULL),
-                     error = function(e) list(df = NULL, err = conditionMessage(e)))
-      state$raw_data <- rr$df
-      state$raw_data_err <- rr$err   # 供渲染失败时给出明确提示（见下）
+      pin_id <- as.character(body$pinId %||% "")[1]
+      if (is.na(pin_id)) pin_id <- ""
+      pin_id <- trimws(pin_id)
+      if (nzchar(pin_id)) {
+        # P1-8：代码图按 pinId 使用保存时的数据快照，不能再按当前 spec 覆盖
+        if (!grepl("^P[0-9]+$", pin_id)) return(json_error("pinId 不合法", 400))
+        snap <- .pin_snapshot_load(state$pin_store, pin_id)
+        if (!is.null(snap$df)) {
+          rr <- list(df = snap$df, err = NULL)
+        } else {
+          rr <- tryCatch(list(df = ggspec_resolve_data(spec, state), err = NULL),
+                         error = function(e) list(df = NULL, err = conditionMessage(e)))
+          if (!is.null(rr$err) && nzchar(snap$err %||% "")) {
+            rr$err <- paste0(rr$err, "；", snap$err)
+          }
+        }
+      } else {
+        rr <- tryCatch(list(df = ggspec_resolve_data(spec, state), err = NULL),
+                       error = function(e) list(df = NULL, err = conditionMessage(e)))
+      }
+      # 数据只交给本次渲染（显式 data_df），不写入共享的 state$raw_data：
+      # 多标签页各自的原始代码渲染不能互相覆盖数据集（P2-8）。
+      raw_err <- rr$err
       width <- clamp_px(body$width, 800, 16, 10000); height <- clamp_px(body$height, 500, 16, 10000)
       dpi <- clamp_px(body$dpi, 150, 24, 600)
       res <- tryCatch(ggspec_render_rawcode(code, state, width, height, dpi,
-                                            png_dir = state$plot_dir),
+                                            png_dir = state$plot_dir, data_df = rr$df),
                       error = function(e) e)
       if (inherits(res, "error")) {
         msg <- if (inherits(res, "ggplot_error")) res$message else conditionMessage(res)
         # 数据解析失败的常见表象是 eval 时「找不到 df」——附上解析错误，别让用户猜
-        if (!is.null(state$raw_data_err %||% NULL) &&
+        if (!is.null(raw_err) &&
             grepl("找不到对象|not found|could not find", msg, ignore.case = TRUE)) {
-          msg <- paste0(msg, "\n（当前数据源解析也失败了：", state$raw_data_err, "）")
+          msg <- paste0(msg, "\n（当前数据源解析也失败了：", raw_err, "）")
         }
         return(json_response(list(ok = FALSE, error = msg)))
       }
@@ -980,11 +1051,6 @@ ggspec_api_app <- function(state) {
         file.copy(file.path(state$plot_dir, basename(rr$pngUrl)), target, overwrite = TRUE)
       }
     }
-    # 代码图的数据快照：预览/缩略图渲染前装载，供代码里的 df 使用
-    .pin_load_data <- function(id) {
-      dp <- state$pin_store$data_path(id)
-      if (file.exists(dp)) state$raw_data <- tryCatch(readRDS(dp), error = function(e) state$raw_data)
-    }
     if (path == "/api/pins" && method == "GET") {
       return(json_response(list(ok = TRUE, pins = state$pin_store$list())))
     }
@@ -1077,7 +1143,9 @@ ggspec_api_app <- function(state) {
       if (!identical(as.character(it$type %||% "spec"), "code")) {
         return(json_response(list(ok = TRUE, type = "spec", specJson = it$specJson)))
       }
-      .pin_load_data(id)
+      # 恢复保存时的数据快照；同时把元数据（mode/source/prep）回传给前端
+      snap <- .pin_snapshot_load(state$pin_store, id)
+      if (!is.null(snap$df)) state$raw_data <- snap$df
       # 旧条目缺缩略图：按保存的代码补渲染一张
       if (!file.exists(state$pin_store$thumb_path(id))) {
         .pin_render_thumb((it$code %||% list())$text, it$renderOpts,
@@ -1088,39 +1156,45 @@ ggspec_api_app <- function(state) {
         ok = TRUE, type = "code",
         code = as.character((it$code %||% list())$text %||% ""),
         renderOpts = it$renderOpts %||% list(),
+        data = it$data %||% list(mode = "none"),
+        hasSnapshot = !is.null(snap$df),
         pngUrl = if (thumb_ok) paste0("/api/pins/thumb/", id, ".png") else ""
       )))
     }
     if (startsWith(path, "/api/pins/thumb/") && method == "GET") {
       fn <- gsub("[^A-Za-z0-9_.-]", "", basename(path))
       id <- sub("\\.png$", "", fn)
-      full <- file.path(dirname(state$pin_store$thumb_path("x")), paste0(id, ".png"))
+      not_found <- list(status = 404L,
+                        headers = list("Content-Type" = "text/plain"), body = "not found")
+      # 先确认图库条目存在：已删除条目的孤儿缓存文件不能再被提供
+      if (!grepl("^P[0-9]+$", id)) return(not_found)
+      it <- tryCatch(state$pin_store$list_full()[[id]], error = function(e) NULL)
+      if (is.null(it)) return(not_found)
+      full <- state$pin_store$thumb_path(id)
       # 缩略图懒生成：spec 图按 spec 渲染，代码图按代码渲染，生成后缓存
       if (!file.exists(full)) {
-        it <- tryCatch(state$pin_store$list_full()[[id]], error = function(e) NULL)
-        if (!is.null(it)) {
-          if (identical(as.character(it$type %||% "spec"), "code")) {
-            .pin_load_data(id)
-            .pin_render_thumb((it$code %||% list())$text, it$renderOpts, full)
-          } else if (nzchar(as.character(it$specJson %||% ""))) {
-            sp <- tryCatch(jsonlite::fromJSON(as.character(it$specJson), simplifyVector = FALSE),
-                           error = function(e) NULL)
-            if (!is.null(sp)) {
-              gen <- tryCatch(ggspec_pipeline(sp, state$meta, state), error = function(e) NULL)
-              if (!is.null(gen)) {
-                rf <- tryCatch(ggspec_render_file(gen$eval_code, gen$env_list,
-                                                  width = 480, height = 300, dpi = 96),
-                               error = function(e) NULL)
-                if (!is.null(rf)) {
-                  file.copy(rf$path, full, overwrite = TRUE)
-                  unlink(rf$path)
-                }
+        if (identical(as.character(it$type %||% "spec"), "code")) {
+          snap <- .pin_snapshot_load(state$pin_store, id)
+          if (!is.null(snap$df)) state$raw_data <- snap$df
+          .pin_render_thumb((it$code %||% list())$text, it$renderOpts, full)
+        } else if (nzchar(as.character(it$specJson %||% ""))) {
+          sp <- tryCatch(jsonlite::fromJSON(as.character(it$specJson), simplifyVector = FALSE),
+                         error = function(e) NULL)
+          if (!is.null(sp)) {
+            gen <- tryCatch(ggspec_pipeline(sp, state$meta, state), error = function(e) NULL)
+            if (!is.null(gen)) {
+              rf <- tryCatch(ggspec_render_file(gen$eval_code, gen$env_list,
+                                                width = 480, height = 300, dpi = 96),
+                             error = function(e) NULL)
+              if (!is.null(rf)) {
+                file.copy(rf$path, full, overwrite = TRUE)
+                unlink(rf$path)
               }
             }
           }
         }
       }
-      if (!file.exists(full)) return(list(status = 404L, headers = list("Content-Type" = "text/plain"), body = "not found"))
+      if (!file.exists(full)) return(not_found)
       return(list(status = 200L,
                   headers = list("Content-Type" = "image/png", "Cache-Control" = "no-store"),
                   body = readBin(full, "raw", file.info(full)$size)))

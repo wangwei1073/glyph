@@ -18,6 +18,11 @@ const host = ref(null)
 let view = null
 let initPromise = null
 let mods = null
+// 生命周期守卫：build() 里有多个 await（动态 import），期间组件可能已卸载。
+// onBeforeUnmount 在 setup 阶段同步注册（见文件末尾），这里用 disposed 标记 +
+// 手动持有的 watcher stop 来清理，不能依赖在 await 之后调用 onBeforeUnmount。
+let disposed = false
+let stopColumnsWatch = null
 
 const wrapClass = computed(() => ['cm-host', `cm-host--${props.height}`, { 'cm-host--ro': props.readonly }])
 
@@ -36,6 +41,7 @@ async function build() {
     import('@codemirror/theme-one-dark'),
     import('@codemirror/commands')
   ])
+  if (disposed) return null
   mods = { EditorState, EditorView, toggleComment }
 
   const extensions = [
@@ -56,16 +62,17 @@ async function build() {
   if (!props.readonly) {
     const AC = await import('@codemirror/autocomplete')
     const { rCompletionSource, preloadCompletions, setDataColumns } = await import('../rCompletion.js')
+    if (disposed) return null
     // 把当前数据的列名注入补全模块（aes() 内补列名用）
     try {
       const { useDataStore } = await import('../stores/data.js')
+      if (disposed) return null
       const ds = useDataStore()
       setDataColumns((ds.columns || []).map((c) => c.name))
       // 数据源变化时同步（用户切换数据集后 aes() 里的列名要跟着变）
-      const stop = watch(() => (ds.columns || []).map((c) => c.name).join('\u0001'), () => {
+      stopColumnsWatch = watch(() => (ds.columns || []).map((c) => c.name).join('\u0001'), () => {
         setDataColumns((ds.columns || []).map((c) => c.name))
       })
-      onBeforeUnmount(stop)
     } catch { /* 数据 store 不可用时忽略，仅少了列名补全 */ }
     extensions.push(
       AC.autocompletion({
@@ -100,6 +107,8 @@ async function build() {
     }))
   }
 
+  // 卸载后才完成初始化：不再 new EditorView（否则会挂到已卸载的节点上）
+  if (disposed || !host.value) return null
   view = new EditorView({
     parent: host.value,
     state: EditorState.create({ doc: props.modelValue, extensions })
@@ -126,7 +135,13 @@ watch(() => props.modelValue, (val) => {
 
 onMounted(() => { init().catch(() => {}) })
 onBeforeUnmount(() => {
-  if (view) { view.destroy(); view = null; initPromise = null }
+  disposed = true
+  if (stopColumnsWatch) {
+    try { stopColumnsWatch() } catch { /* 忽略 */ }
+    stopColumnsWatch = null
+  }
+  if (view) { view.destroy(); view = null }
+  initPromise = null
 })
 </script>
 

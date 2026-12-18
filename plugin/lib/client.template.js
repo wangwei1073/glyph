@@ -85,7 +85,12 @@ window.__ModuleLoader__.load({
               setState(st && st.ok !== false ? st
                 : { running: false, starting: false, url: '', error: (st && st.error) || 'Glyph 未运行' })
             }).catch(() => {
-              if (alive) setState({ running: false, starting: false, url: '', error: '无法连接 Glyph 控制服务（端口 ' + CONTROL_PORT + '）' })
+              if (alive) setState({
+                running: false, starting: false, url: '',
+                error: '无法连接 Glyph 控制服务（端口 ' + CONTROL_PORT + '）。'
+                  + '插件目录可能不可写（无法生成 lib/client.js，控制服务与 Glyph 均已停用），或宿主尚未重新加载；'
+                  + '请把插件复制到可写目录并在 DSH 重新加载/重启后重试（详见 plugin/README.md）。'
+              })
             })
           }
           load()

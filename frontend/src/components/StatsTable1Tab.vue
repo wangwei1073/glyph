@@ -30,22 +30,42 @@ const t1Cols = ref({ all: [], groupable: [] })
 const t1StatOptions = ref([])
 const canT1 = computed(() => props.hasSource && t1Vars.value.length > 0)
 
+let t1Seq = 0
 async function loadT1Columns() {
-  if (!props.hasSource) { t1Cols.value = { all: [], groupable: [] }; return }
+  if (!props.hasSource) {
+    t1Seq++
+    t1Cols.value = { all: [], groupable: [] }
+    t1StatOptions.value = []
+    t1Vars.value = []
+    t1By.value = ''
+    result.value = null
+    tabError.value = ''
+    return
+  }
+  const token = ++t1Seq
+  tabError.value = ''
   try {
     const r = await table1Columns(props.source, props.prep)
+    if (token !== t1Seq) return
     t1Cols.value = { all: r.all || [], groupable: r.groupable || [] }
     t1StatOptions.value = r.stats || []
     t1Vars.value = t1Vars.value.filter(v => t1Cols.value.all.includes(v))
     if (t1By.value && !t1Cols.value.groupable.includes(t1By.value)) t1By.value = ''
     if (!t1Vars.value.length) t1Vars.value = t1Cols.value.all.filter(v => v !== t1By.value)
   } catch (e) {
+    if (token !== t1Seq) return
     tabError.value = e.message
   }
 }
 
 // 页签激活时加载（与原 watch(tab) 语义一致）
-watch(() => props.active, (v) => { if (v) loadT1Columns() })
+watch(() => props.active, (v) => { if (v) loadT1Columns() }, { immediate: true })
+// 数据源 / 准备步骤变化时，旧基线表结果失效；页签打开中则立即重载列
+watch(() => JSON.stringify([props.source, props.prep]), () => {
+  tabError.value = ''
+  result.value = null
+  if (props.active) loadT1Columns()
+})
 
 const t1Opts = () => ({
   vars: t1Vars.value, by: t1By.value, statId: t1Stat.value,

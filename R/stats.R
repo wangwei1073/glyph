@@ -202,8 +202,11 @@ stats_agg <- function(d, vars = character(0), groupBy = character(0),
 }
 
 ## ---- 配对线数据集（配对检验结果的可视化前置）--------------------------------
-# 把「数值列 + 两水平分组列」按行位置配对，转成 id/variable/value 长表。
-# 行位置配对与 t.test.paired 的逐位置语义一致（同一观测两次测量按行序对应）。
+# 把「数值列 + 两水平分组列」逐位置配对，转成 id/variable/value 长表。
+# 与 stats_test 的 t.test.paired 使用同一套配对定义：
+#   1) 先丢弃分组缺失的行；
+#   2) 两个水平各自按原行序保留观测（包含 y 缺失），要求两水平观测数相等；
+#   3) 第 k 个观测配成一对，任一侧缺失则该对整对删除。
 stats_paired_df <- function(d, y, group) {
   y <- as.character(y)[1]
   g <- as.character(group)[1]
@@ -215,13 +218,23 @@ stats_paired_df <- function(d, y, group) {
   keep <- !is.na(gv) & gv %in% lv
   d2 <- d[keep, , drop = FALSE]
   gv2 <- as.character(d2[[g]])
-  n1 <- sum(gv2 == lv[1]); n2 <- sum(gv2 == lv[2])
-  if (n1 != n2) stop(sprintf("两个水平的观测数不一致（%d vs %d）：逐位置配对要求成对，请检查行序", n1, n2))
+  a <- d2[[y]][gv2 == lv[1]]
+  b <- d2[[y]][gv2 == lv[2]]
+  n1 <- length(a); n2 <- length(b)
+  if (n1 != n2) {
+    stop(sprintf("两个水平的观测数不一致（%s: %d，%s: %d），无法逐位置配对；请检查行序或改用独立样本检验",
+                 lv[1], n1, lv[2], n2))
+  }
+  ok <- !is.na(a) & !is.na(b)
+  k <- sum(ok)
+  if (k < 2) stop("配对线需要至少 2 对完整观测")
+  a <- a[ok]; b <- b[ok]
   out <- data.frame(
-    id = seq_len(n1),
-    variable = factor(rep(lv, each = n1), levels = lv),
-    value = c(d2[[y]][gv2 == lv[1]], d2[[y]][gv2 == lv[2]]),
+    id = seq_len(k),
+    variable = factor(rep(lv, each = k), levels = lv),
+    value = c(a, b),
     stringsAsFactors = FALSE)
   rownames(out) <- NULL
-  list(df = out, level1 = lv[1], level2 = lv[2], y = y, group = g, n = n1)
+  list(df = out, level1 = lv[1], level2 = lv[2], y = y, group = g, n = k,
+       nDropped = n1 - k)
 }

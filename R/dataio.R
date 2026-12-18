@@ -88,11 +88,21 @@ DataStore <- local({
     },
     list = function() lapply(names(.items), function(id) .info_wrap(.items[[id]])),
     remove = function(id) {
+      # 只允许删除确实存在于内存索引里的用户数据（id 形如 uN）：
+      # body$id 来自请求，绝不能把 "../victim" 之类拼进路径后 unlink 任意 .rds
+      id <- tryCatch(as.character(id)[1], error = function(e) NA_character_)
+      if (is.na(id) || !grepl("^u[0-9]+$", id)) return(invisible(FALSE))
+      if (is.null(.items[[id]])) return(invisible(FALSE))
       .items[[id]] <<- NULL
       if (!is.null(.dir)) {
-        unlink(.item_file(id))
+        target <- .item_file(id)
+        # 双保险：目标路径必须规范化后仍位于数据目录内才允许 unlink
+        base <- normalizePath(.dir, winslash = "/", mustWork = FALSE)
+        norm <- normalizePath(target, winslash = "/", mustWork = FALSE)
+        if (startsWith(norm, paste0(sub("/+$", "", base), "/"))) unlink(target)
         .save_meta()
       }
+      invisible(TRUE)
     }
   )
 })
@@ -205,7 +215,81 @@ data_from_paste <- function(text) {
 #   2) summary 抽样前不 set.seed，展示的行数可能与实际 prepare 不一致。
 # 现在只有一份引擎：collect=TRUE 额外产出步骤/代码（摘要模式，单步出错记录后继续）；
 # collect=FALSE 只返回结果（严格模式，出错即 stop）。新增加工步骤只改这里。
-.prep_run <- function(df, prep, collect = FALSE) {
+
+# 填充值 -> 可复现 R 字面量（按列的最终类型输出，数值/日期/逻辑不会退化成字符）
+.fill_literal_code <- function(val) {
+  if (is.factor(val)) return(r_string(as.character(val)))
+  if (inherits(val, "Date")) return(sprintf("as.Date(%s)", r_string(format(val, "%Y-%m-%d"))))
+  if (inherits(val, "POSIXct")) {
+    tz <- attr(val, "tzone")
+    tz <- if (is.null(tz) || !length(tz) || is.na(tz[1])) "" else as.character(tz[1])
+    s <- format(val, "%Y-%m-%d %H:%M:%OS6", tz = tz)
+    return(sprintf("as.POSIXct(%s, tz = %s)", r_string(s), r_string(tz)))
+  }
+  if (is.logical(val)) return(if (isTRUE(val)) "TRUE" else "FALSE")
+  if (is.numeric(val)) {
+    if (is.integer(val)) return(sprintf("%dL", val))
+    return(.num_literal(val))
+  }
+  if (is.character(val)) return(r_string(val))
+  r_literal(val)
+}
+
+.fillna_constant_value <- function(x0, raw, nm) {
+  s <- if (is.null(raw)) "" else as.character(raw)[1]
+  if (is.na(s)) s <- "NA"
+  # 字符/因子列的常量本身就是字符串；因子水平在写回时追加
+  if (is.character(x0) || is.factor(x0)) return(s)
+  if (!nzchar(trimws(s)) || identical(s, "NA")) {
+    stop(sprintf("常量填充值不能为空（列 %s 类型 %s）", nm, class(x0)[1]), call. = FALSE)
+  }
+  val <- tryCatch(.coerce_value(s, .template_of(x0)), error = function(e) e)
+  if (inherits(val, "error") || length(val) != 1L || is.na(val)) {
+    stop(sprintf("填充值 %s 无法转换为列 %s 的类型（%s）", s, nm, class(x0)[1]), call. = FALSE)
+  }
+  val
+}
+
+.prep_fillna_plan <- function(x0, f, nm) {
+  m <- as.character(f$method %||% "constant")
+  vals <- x0[!is.na(x0)]
+  if (!m %in% c("constant", "mean", "median", "mode")) {
+    stop(sprintf("未知缺失值填充方法: %s", m), call. = FALSE)
+  }
+  val <- switch(m,
+    constant = .fillna_constant_value(x0, f$value, nm),
+    mean = {
+      if (!(is.numeric(x0) || inherits(x0, "Date") || inherits(x0, "POSIXct"))) {
+        stop(sprintf("均值填充仅支持数值/日期时间列（列 %s 类型 %s）", nm, class(x0)[1]), call. = FALSE)
+      }
+      if (!length(vals)) stop(sprintf("列 %s 没有非缺失值，无法计算均值", nm), call. = FALSE)
+      v <- tryCatch(mean(vals, na.rm = TRUE), error = function(e) e)
+      if (inherits(v, "error") || length(v) != 1L || is.na(v)) {
+        stop(sprintf("列 %s 无法计算均值", nm), call. = FALSE)
+      }
+      v
+    },
+    median = {
+      if (!(is.numeric(x0) || inherits(x0, "Date") || inherits(x0, "POSIXct"))) {
+        stop(sprintf("中位数填充仅支持数值/日期时间列（列 %s 类型 %s）", nm, class(x0)[1]), call. = FALSE)
+      }
+      if (!length(vals)) stop(sprintf("列 %s 没有非缺失值，无法计算中位数", nm), call. = FALSE)
+      v <- tryCatch(stats::median(vals, na.rm = TRUE), error = function(e) e)
+      if (inherits(v, "error") || length(v) != 1L || is.na(v)) {
+        stop(sprintf("列 %s 无法计算中位数", nm), call. = FALSE)
+      }
+      v
+    },
+    mode = {
+      if (!length(vals)) stop(sprintf("列 %s 没有非缺失值，无法计算众数", nm), call. = FALSE)
+      ux <- unique(vals)
+      counts <- vapply(seq_along(ux), function(i) sum(vals == ux[i]), integer(1))
+      ux[which.max(counts)]
+    })
+  list(method = m, value = val)
+}
+
+.prep_run <- function(df, prep, collect = FALSE, df_name = "df") {
   if (is.null(df)) {
     if (collect) return(list(df = NULL, steps = list(), code = character(0)))
     return(df)
@@ -213,10 +297,21 @@ data_from_paste <- function(text) {
   prep <- prep %||% list()
   steps <- list()
   code <- character(0)
+  row_changed <- FALSE
   add_step <- function(s) steps[[length(steps) + 1L]] <<- s
-  add_code <- function(c) code <<- c(code, c)
+  add_code <- function(x) { if (length(x)) code <<- c(code, x) }
+  col_get <- function(nm) .df_col(df_name, nm)
+  type_fns <- c(num = "as.numeric", chr = "as.character", fct = "as.factor",
+                lgl = "as.logical", date = "as.Date")
   seed <- prep$seed
-  if (!is.null(seed) && is.numeric(seed)) set.seed(as.integer(seed))
+  seed_int <- NULL
+  if (!is.null(seed) && is.numeric(seed) && length(seed) == 1L && !is.na(seed)) {
+    seed_int <- as.integer(seed)
+  }
+  if (!is.null(seed_int)) {
+    set.seed(seed_int)
+    if (collect) add_code(sprintf("set.seed(%d)", seed_int))
+  }
 
   # 类型转换（先做，后续筛选/派生依赖正确类型）
   for (t in prep$types %||% list()) {
@@ -224,6 +319,7 @@ data_from_paste <- function(text) {
     nm <- trimws(as.character(t$name %||% ""))
     to <- as.character(t$type %||% "")
     if (!nzchar(nm) || !nm %in% names(df) || !nzchar(to)) next
+    col <- col_get(nm)
     df[[nm]] <- switch(to,
       num = suppressWarnings(as.numeric(df[[nm]])),
       chr = as.character(df[[nm]]), fct = as.factor(df[[nm]]),
@@ -231,9 +327,8 @@ data_from_paste <- function(text) {
       date = suppressWarnings(as.Date(df[[nm]])), df[[nm]])
     if (collect) {
       add_step(list(type = "type", name = nm, to = to))
-      fn <- c(num = "as.numeric", chr = "as.character", fct = "as.factor",
-              lgl = "as.logical", date = "as.Date")[[to]]
-      add_code(sprintf("df$%s <- %s(df$%s)", nm, fn, nm))
+      fn <- unname(type_fns[to])
+      if (!is.na(fn)) add_code(sprintf("%s <- %s(%s)", col, fn, col))
     }
   }
 
@@ -242,6 +337,7 @@ data_from_paste <- function(text) {
     if (isTRUE(tx$disabled)) next
     nm <- trimws(as.character(tx$name %||% ""))
     if (!nzchar(nm) || !nm %in% names(df)) next
+    col <- col_get(nm)
     x0 <- as.character(df[[nm]])
     op <- as.character(tx$op %||% "trim")
     if (identical(op, "split")) {
@@ -254,8 +350,11 @@ data_from_paste <- function(text) {
       df[[i2]] <- vapply(parts, function(p) if (length(p) >= 2) p[2] else NA_character_, "")
       if (collect) {
         add_step(list(type = "text", name = nm, op = "split", into1 = i1, into2 = i2))
-        add_code(sprintf("df <- tidyr::separate(df, %s, into = c(%s, %s), sep = %s, extra = 'drop')",
-                         deparse(nm), deparse(i1), deparse(i2), deparse(sep)))
+        add_code(c(
+          sprintf("%s <- vapply(strsplit(as.character(%s), %s, fixed = TRUE), function(p) if (length(p) >= 1) p[1] else NA_character_, \"\")",
+                  col_get(i1), col, r_string(sep)),
+          sprintf("%s <- vapply(strsplit(as.character(%s), %s, fixed = TRUE), function(p) if (length(p) >= 2) p[2] else NA_character_, \"\")",
+                  col_get(i2), col, r_string(sep))))
       }
       next
     }
@@ -270,13 +369,16 @@ data_from_paste <- function(text) {
     if (collect) {
       changed <- sum(!is.na(x0) & (is.na(new) | x0 != new))
       add_step(list(type = "text", name = nm, op = op, changed = changed))
+      from <- as.character(tx$from %||% "")
+      to2 <- as.character(tx$to %||% "")
       add_code(switch(op,
-        trim = sprintf("df$%s <- trimws(df$%s)", nm, nm),
-        upper = sprintf("df$%s <- toupper(df$%s)", nm, nm),
-        lower = sprintf("df$%s <- tolower(df$%s)", nm, nm),
-        replace = sprintf("df$%s <- gsub(%s, %s, df$%s, fixed = TRUE)", nm,
-                          deparse(as.character(tx$from %||% "")),
-                          deparse(as.character(tx$to %||% "")), nm)))
+        trim = sprintf("%s <- trimws(as.character(%s))", col, col),
+        upper = sprintf("%s <- toupper(as.character(%s))", col, col),
+        lower = sprintf("%s <- tolower(as.character(%s))", col, col),
+        replace = if (nzchar(from))
+          sprintf("%s <- gsub(%s, %s, as.character(%s), fixed = TRUE)", col, r_string(from), r_string(to2), col)
+        else sprintf("%s <- as.character(%s)", col, col),
+        sprintf("%s <- as.character(%s)", col, col)))
     }
   }
 
@@ -289,12 +391,26 @@ data_from_paste <- function(text) {
     if (collect) {
       add_step(list(type = "outlier", name = r$nm, method = r$method,
                     action = r$action, n = r$n))
-      add_code(switch(r$action,
-        flag = sprintf("df$%s_outlier <- !is.na(df$%s) & (df$%s < %.6g | df$%s > %.6g)",
-                       r$nm, r$nm, r$nm, r$lo, r$nm, r$hi),
-        drop = sprintf("df <- df[!is.na(df$%s) & (df$%s < %.6g | df$%s > %.6g), , drop = FALSE]",
-                       r$nm, r$nm, r$lo, r$nm, r$hi),
-        winsor = sprintf("df$%s <- pmin(pmax(df$%s, %.6g), %.6g)", r$nm, r$nm, r$lo, r$hi)))
+      col <- col_get(r$nm)
+      lo <- .num_literal(r$lo)
+      hi <- .num_literal(r$hi)
+      xv <- ".gg_out_x"
+      x_line <- sprintf("%s <- suppressWarnings(as.numeric(%s))", xv, col)
+      if (identical(r$action, "flag")) {
+        add_code(c(x_line,
+          sprintf("%s <- !is.na(%s) & (%s < %s | %s > %s)",
+                  col_get(paste0(r$nm, "_outlier")), xv, xv, lo, xv, hi)))
+      } else if (identical(r$action, "drop")) {
+        add_code(c(x_line,
+          sprintf("%s <- %s[is.na(%s) | (%s >= %s & %s <= %s), , drop = FALSE]",
+                  df_name, df_name, xv, xv, lo, xv, hi)))
+        row_changed <- TRUE
+      } else if (identical(r$action, "winsor")) {
+        add_code(c(x_line,
+          sprintf("%s[!is.na(%s) & %s < %s] <- %s", xv, xv, xv, lo, lo),
+          sprintf("%s[!is.na(%s) & %s > %s] <- %s", xv, xv, xv, hi, hi),
+          sprintf("%s <- %s", col, xv)))
+      }
     }
   }
 
@@ -313,7 +429,10 @@ data_from_paste <- function(text) {
     df[[nm]] <- if (length(val) == 1L) rep(val, nrow(df)) else val
     if (collect) {
       add_step(list(type = "mutate", name = nm))
-      add_code(sprintf("df$%s <- %s", nm, ex))
+      add_code(c(
+        sprintf(".gg_mut_val <- with(%s, %s)", df_name, ex),
+        sprintf("%s <- if (length(.gg_mut_val) == 1L) rep(.gg_mut_val, nrow(%s)) else .gg_mut_val",
+                col_get(nm), df_name)))
     }
   }
 
@@ -327,9 +446,11 @@ data_from_paste <- function(text) {
       df <- df[!drop, , drop = FALSE]
       if (collect) {
         add_step(list(type = "dropna", removed = before - nrow(df), nrow = nrow(df)))
-        add_code(sprintf("df <- df[!apply(is.na(df[, c(%s), drop = FALSE]), 1, %s), , drop = FALSE]",
-                         paste(sprintf('"%s"', cols), collapse = ", "),
+        col_vec <- paste(vapply(cols, r_string, character(1)), collapse = ", ")
+        add_code(sprintf("%s <- %s[!apply(is.na(%s[, c(%s), drop = FALSE]), 1, %s), , drop = FALSE]",
+                         df_name, df_name, df_name, col_vec,
                          if (identical(prep$dropnaHow, "all")) "all" else "any"))
+        row_changed <- TRUE
       }
     }
   }
@@ -342,29 +463,43 @@ data_from_paste <- function(text) {
     x0 <- df[[nm]]
     nas <- is.na(x0)
     if (!any(nas)) next
-    m <- as.character(f$method %||% "constant")
-    val <- switch(m,
-      constant = f$value %||% "",
-      mean = mean(suppressWarnings(as.numeric(x0)), na.rm = TRUE),
-      median = stats::median(suppressWarnings(as.numeric(x0)), na.rm = TRUE),
-      mode = {
-        tab <- table(x0)
-        if (length(tab)) names(tab)[which.max(tab)] else NA
-      }, NA)
-    if (is.character(x0) || identical(m, "mode")) x0[nas] <- as.character(val)
-    else x0[nas] <- suppressWarnings(as.numeric(val))
+    plan <- tryCatch(.prep_fillna_plan(x0, f, nm), error = function(e) e)
+    if (inherits(plan, "error")) {
+      if (collect) {
+        add_step(list(type = "fillna", name = nm,
+                      method = as.character(f$method %||% "constant"),
+                      error = conditionMessage(plan)))
+        next
+      }
+      stop(sprintf("缺失值填充 %s 出错: %s", nm, conditionMessage(plan)), call. = FALSE)
+    }
+    m <- plan$method
+    val <- plan$value
+    add_level <- FALSE
+    if (is.factor(x0)) {
+      v <- as.character(val)
+      add_level <- !is.na(v) && !v %in% levels(x0)
+      if (add_level) levels(x0) <- c(levels(x0), v)
+      x0[nas] <- v
+    } else {
+      x0[nas] <- val
+    }
     df[[nm]] <- x0
     if (collect) {
       add_step(list(type = "fillna", name = nm, method = m, filled = sum(nas)))
-      # 生成代码必须与实际行为一致：数值列填非字符串常量（旧版填 "5" 会把整列变 character）
-      add_code(switch(m,
-        constant = if (is.character(x0) || identical(m, "mode"))
-          sprintf("df$%s[is.na(df$%s)] <- %s", nm, nm, deparse(as.character(f$value %||% "")))
-        else
-          sprintf("df$%s[is.na(df$%s)] <- %s", nm, nm, deparse(suppressWarnings(as.numeric(f$value %||% "")))),
-        mean = sprintf("df$%s[is.na(df$%s)] <- mean(df$%s, na.rm = TRUE)", nm, nm, nm),
-        median = sprintf("df$%s[is.na(df$%s)] <- median(df$%s, na.rm = TRUE)", nm, nm, nm),
-        mode = sprintf("df$%s[is.na(df$%s)] <- names(sort(table(df$%s), decreasing = TRUE))[1]", nm, nm, nm)))
+      # 生成代码必须与实际行为一致：按列类型输出字面量；因子先补水平再赋值
+      col <- col_get(nm)
+      if (m %in% c("constant", "mode")) {
+        if (is.factor(x0) && add_level) {
+          str <- r_string(as.character(val))
+          add_code(sprintf("if (!%s %%in%% levels(%s)) levels(%s) <- c(levels(%s), %s)",
+                           str, col, col, col, str))
+        }
+        add_code(sprintf("%s[is.na(%s)] <- %s", col, col, .fill_literal_code(val)))
+      } else {
+        fn <- if (identical(m, "mean")) "mean" else "stats::median"
+        add_code(sprintf("%s[is.na(%s)] <- %s(%s, na.rm = TRUE)", col, col, fn, col))
+      }
     }
   }
 
@@ -382,15 +517,20 @@ data_from_paste <- function(text) {
       stop(sprintf("筛选表达式出错: %s", conditionMessage(keep)), call. = FALSE)
     }
     if (!is.logical(keep)) {
-      if (collect) return(list(df = df, steps = steps, code = code))  # 摘要模式：静默跳过
-      stop(sprintf("筛选表达式必须返回 TRUE/FALSE，当前返回 %s（例如写 hwy > 20 而不是 hwy）",
-                   class(keep)[1]), call. = FALSE)
+      msg <- sprintf("筛选表达式必须返回 TRUE/FALSE，当前返回 %s（例如写 hwy > 20 而不是 hwy）",
+                     class(keep)[1])
+      if (collect) {
+        add_step(list(type = "filter", error = msg))
+        return(list(df = df, steps = steps, code = code))
+      }
+      stop(msg, call. = FALSE)
     }
     keep <- keep & !is.na(keep)
     df <- df[keep, , drop = FALSE]
     if (collect) {
       add_step(list(type = "filter", removed = before - nrow(df), nrow = nrow(df)))
-      add_code(sprintf("df <- subset(df, %s)", flt))
+      add_code(sprintf("%s <- subset(%s, %s)", df_name, df_name, flt))
+      row_changed <- TRUE
     }
   }
 
@@ -403,23 +543,38 @@ data_from_paste <- function(text) {
       df <- df[!duplicated(df[, cols, drop = FALSE]), , drop = FALSE]
       if (collect) {
         add_step(list(type = "dedup", removed = before - nrow(df), nrow = nrow(df)))
-        add_code(sprintf("df <- df[!duplicated(df[, c(%s), drop = FALSE]), , drop = FALSE]",
-                         paste(sprintf('"%s"', cols), collapse = ", ")))
+        col_vec <- paste(vapply(cols, r_string, character(1)), collapse = ", ")
+        add_code(sprintf("%s <- %s[!duplicated(%s[, c(%s), drop = FALSE]), , drop = FALSE]",
+                         df_name, df_name, df_name, col_vec))
+        row_changed <- TRUE
       }
     }
   }
 
   # 抽样
   n <- prep$sample
-  if (!isTRUE(prep$sampleDisabled) && !is.null(n) && is.numeric(n) && n > 0 && n < nrow(df)) {
+  if (!isTRUE(prep$sampleDisabled) && !is.null(n) && is.numeric(n) && length(n) == 1L &&
+      !is.na(n) && n > 0 && n < nrow(df)) {
+    # 未设种子时使用固定默认种子，保证渲染与复制/导出代码抽到同一批行
+    if (is.null(seed_int)) {
+      set.seed(1L)
+      if (collect) add_code("set.seed(1L)")
+    }
     df <- df[sample.int(nrow(df), as.integer(n)), , drop = FALSE]
     if (collect) {
       add_step(list(type = "sample", n = nrow(df)))
-      add_code(sprintf("set.seed(%s); df <- df[sample.int(nrow(df), %d), ]",
-                       as.character(prep$seed %||% "NULL"), nrow(df)))
+      add_code(sprintf("%s <- %s[sample.int(nrow(%s), %dL), , drop = FALSE]",
+                       df_name, df_name, df_name, as.integer(n)))
+      row_changed <- TRUE
     }
   }
-  if (collect) return(list(df = df, steps = steps, code = code))
+  if (collect) {
+    if (row_changed) {
+      add_code(sprintf("rownames(%s) <- NULL", df_name))
+      rownames(df) <- NULL
+    }
+    return(list(df = df, steps = steps, code = code))
+  }
   rownames(df) <- NULL
   df
 }
@@ -505,6 +660,8 @@ src_id_of <- function(src) {
   if (is.numeric(template)) {
     out <- suppressWarnings(as.numeric(v))
     if (is.na(out)) stop(sprintf("值 %s 无法转成数值列", as.character(v)))
+    if (is.integer(template) && is.finite(out) && out == trunc(out) &&
+        abs(out) <= .Machine$integer.max) return(as.integer(out))
     return(out)
   }
   if (is.logical(template)) {
@@ -518,11 +675,24 @@ src_id_of <- function(src) {
     if (is.na(out)) stop(sprintf("值 %s 无法转成日期列", as.character(v)))
     return(out)
   }
+  if (inherits(template, "POSIXct")) {
+    s <- as.character(v)
+    tz <- attr(template, "tzone")
+    tz <- if (is.null(tz) || !length(tz) || is.na(tz[1])) "" else as.character(tz[1])
+    out <- suppressWarnings(as.POSIXct(s, tz = tz))
+    if (is.na(out)) stop(sprintf("值 %s 无法转成日期时间列", s))
+    return(out)
+  }
   as.character(v)
 }
 
-# 取列模板值（空列返回 NULL，交给 .coerce_value 按字符处理）
-.template_of <- function(x) if (length(x)) x[[1]] else NULL
+# 取列模板值：空列也保留列的类型/因子水平/时区（旧版空列返回 NULL 会退化成字符）
+.template_of <- function(x) {
+  if (is.null(x)) return(NULL)
+  out <- x[NA_integer_]
+  if (is.factor(x)) levels(out) <- levels(x)
+  out
+}
 
 # 把新值写入因子列：必要时追加水平，避免静默变成 NA
 .set_factor_cell <- function(x, i, v) {
@@ -552,26 +722,25 @@ src_id_of <- function(src) {
       df <- df[-idx, , drop = FALSE]
     } else if (kind == "rowIns") {
       vals <- op$values %||% list()
-      out <- lapply(setNames(names(df), names(df)), function(col) {
-        if (col == ".gg_rid") return(NA)
+      # 用数据框自身生成 1 行原型：空列也保留 numeric/Date/factor(水平)/integer 等类型
+      new_row <- df[NA_integer_, , drop = FALSE]
+      for (col in setdiff(names(df), ".gg_rid")) {
+        x <- new_row[[col]]
         v <- vals[[col]]
-        if (is.null(v)) return(if (is.character(df[[col]][1])) "" else NA)
-        .coerce_value(v, .template_of(df[[col]]))
-      })
-      # 因子列：把新行提升为同水平集的因子，否则 rbind 会报类型不匹配
-      for (col in names(df)) {
-        if (is.factor(df[[col]]) && !is.null(out[[col]]) && !all(is.na(out[[col]]))) {
-          v <- as.character(out[[col]])
-          out[[col]] <- factor(v, levels = union(levels(df[[col]]), v))
+        if (is.null(v)) {
+          if (is.character(x)) new_row[[col]] <- ""
+        } else if (is.factor(x)) {
+          new_row[[col]] <- .set_factor_cell(x, 1L, as.character(v))
+        } else {
+          cv <- .coerce_value(v, .template_of(x))
+          x[1] <- cv
+          new_row[[col]] <- x
         }
       }
-      new_row <- as.data.frame(out, stringsAsFactors = FALSE)
       if (!nrow(df)) {
         nrid <- 1L
       } else {
         nrid <- max(df$.gg_rid, na.rm = TRUE) + 1L
-        # 同列名对齐，避免类型错乱
-        new_row <- new_row[, names(df), drop = FALSE]
       }
       new_row$.gg_rid <- nrid
       df <- rbind(df, new_row)

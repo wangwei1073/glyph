@@ -39,10 +39,22 @@ const regYOptions = computed(() => {
 const canReg = computed(() => props.hasSource && !!regY.value &&
   (regMethod.value === 'corr' ? regXs.value.length >= 1 : regXs.value.length >= 1))
 
+let regSeq = 0
 async function loadRegColumns() {
-  if (!props.hasSource) { regCols.value = { numeric: [], categorical: [], binary: [], count: [] }; return }
+  if (!props.hasSource) {
+    regSeq++
+    regCols.value = { numeric: [], categorical: [], binary: [], count: [] }
+    regY.value = ''
+    regXs.value = []
+    result.value = null
+    tabError.value = ''
+    return
+  }
+  const token = ++regSeq
+  tabError.value = ''
   try {
     const r = await regColumns(props.source, props.prep)
+    if (token !== regSeq) return
     regCols.value = { numeric: r.numeric || [], categorical: r.categorical || [],
                       binary: r.binary || [], count: r.count || [] }
     // 清理失效选择
@@ -50,12 +62,19 @@ async function loadRegColumns() {
     if (regY.value && !regYOptions.value.includes(regY.value)) regY.value = ''
     if (!regY.value && regYOptions.value.length) regY.value = regYOptions.value[0]
   } catch (e) {
+    if (token !== regSeq) return
     tabError.value = e.message
   }
 }
 
 // 页签激活时加载（与原 watch(tab) 语义一致）
-watch(() => props.active, (v) => { if (v) loadRegColumns() })
+watch(() => props.active, (v) => { if (v) loadRegColumns() }, { immediate: true })
+// 数据源 / 准备步骤在页签保持打开时变化：旧结果失效并重载列选项
+watch(() => JSON.stringify([props.source, props.prep]), () => {
+  tabError.value = ''
+  result.value = null
+  if (props.active) loadRegColumns()
+})
 
 // 切换方法时重置不适用的选择（与原 watch(regMethod) 一致，含清空结果）
 watch(regMethod, () => {

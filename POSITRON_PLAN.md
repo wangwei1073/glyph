@@ -1,6 +1,18 @@
 # Glyph for Positron · 插件版实施计划
 
-> 版本：v1.0 计划　｜　日期：2026-11-09
+> **状态：历史计划快照（2026-11-09），已非活跃开发计划，请勿当作当前实现说明。**
+> 当前实现与配置以 [positron-ext/src/extension.ts](positron-ext/src/extension.ts)、
+> [positron-ext/package.json](positron-ext/package.json) 和 [README.md](README.md) 为准。
+> 本文保留当时的规划文本；与现状的主要差异：
+>
+> - 仍是单文件 `extension.ts`，未按阶段 0 拆成 4 个 <200 行的文件，也没有 ESLint/单测骨架；
+> - 实际配置项只有 `glyph.projectPath`、`glyph.rscriptPath`（无 `extraArgs` / `heartbeatTimeout` / `autoStart`）；
+> - 实际心跳为每 10 秒 ping 一次、启动参数 `--heartbeat-timeout 120`（R 侧 120 秒无心跳才退出；文中 60 秒是旧计划值）；
+> - 阶段 0.5 的 `--data-dir <workspace>/.glyph`/导出目录接线、阶段 2 的 Console 回传与环境数据互通、
+>   阶段 3 的编辑器/右键/状态栏入口、阶段 5 的发布均未按本计划落地；当前只实现了 L1 原型（打开/停止/状态/URI）。
+> - 现有代码已修复并发 `glyph.open` 重复启动、子进程退出后心跳未清理、以及无启动失败清理的问题；详见源码与 FIXES。
+
+> 版本：v1.0 计划（历史快照）　｜　日期：2026-11-09
 > 前置：最小验证原型已通过（见 [POSITRON_PROTOTYPE.md](POSITRON_PROTOTYPE.md)）
 > 环境基线：Positron 2026.09.1（Code OSS 1.130.0）、Node ≥ 18、R 4.6.1
 
@@ -388,11 +400,11 @@ Glyph 的代码面板已有「复制」按钮。在插件内应能**直接送进
 
 ---
 
-## 八、当前资产清单
+## 八、资产清单（当时快照）
 
 | 资产 | 位置 | 状态 |
 |---|---|---|
-| 验证原型 | [positron-ext/](positron-ext/) | 可运行，待工程化 |
+| 验证原型 | [positron-ext/](positron-ext/) | 当时可运行的原型；当前实现已修复并发启动/心跳清理，以源码为准 |
 | VSIX 包 | `positron-ext/glyph-positron.vsix` | 237 KB，可安装试用 |
 | 验证报告 | [POSITRON_PROTOTYPE.md](POSITRON_PROTOTYPE.md) | 含 5 个已解决问题的细节 |
 | 后端支撑 | `run.R` 的 `--heartbeat`、`R/api.R` 的 `/api/heartbeat` | 已实现并验证 |

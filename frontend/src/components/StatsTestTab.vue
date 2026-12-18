@@ -1,6 +1,6 @@
 <script setup>
 // L2 统计检验页签（轻拆）：输入变量/结果经 defineModel 与壳共享；方法清单由壳的 refreshColumns 提供
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { statsTest } from '../api'
 import { copyText, num, pval, stars } from '../statsShared'
@@ -29,11 +29,21 @@ const testCode = ref(false)
 
 const isCorr = computed(() => testMethod.value.startsWith('cor.test'))
 const needPair = computed(() => ['t.test.paired'].includes(testMethod.value))
+// 候选列互斥：选作数值变量（组间比较的 Y）的列不能再出现在分组候选中，反之亦然
+const yOptions = computed(() => props.numericCols.filter(c =>
+  isCorr.value ? c !== testX.value : c !== testGroup.value))
+const xOptions = computed(() => props.numericCols.filter(c => c !== testY.value))
+const groupOptions = computed(() => props.groupCols.filter(c => c !== testY.value))
 const canRunTest = computed(() => {
   if (!props.hasSource) return false
-  if (isCorr.value) return !!(testY.value && testX.value)
-  if (!testY.value) return false
-  return !!(testGroup.value || isCorr.value)
+  if (isCorr.value) return !!(testY.value && testX.value && testY.value !== testX.value)
+  if (!testY.value || !testGroup.value) return false
+  return testY.value !== testGroup.value
+})
+// 程序回填/手工选择导致同一列时，保留 Y、清空分组，避免提交 y === group 的无意义检验
+watch([testY, testGroup, isCorr], ([y, g, corr]) => {
+  if (!corr && y && g && y === g) testGroup.value = ''
+  if (corr && y && testX.value && y === testX.value) testX.value = ''
 })
 // 方法清单：suggest 不主动推荐配对检验，但它是常用方法 —— 始终补在列表末尾
 const methodOptions = computed(() => {
@@ -51,6 +61,9 @@ const sigClass = computed(() => {
 
 async function runTest() {
   if (!canRunTest.value) { ElMessage.warning('请先选择检验所需的变量'); return }
+  if (!isCorr.value && testY.value === testGroup.value) {
+    ElMessage.warning('数值变量与分组变量不能是同一列'); return
+  }
   testRunning.value = true
   tabError.value = ''
   try {
@@ -83,19 +96,19 @@ async function runTest() {
       <div class="sp-field">
         <label>{{ isCorr ? '变量 Y' : '数值变量' }}</label>
         <el-select v-model="testY" size="small" filterable clearable placeholder="选择列" style="width:100%">
-          <el-option v-for="c in numericCols" :key="c" :value="c" :label="c" />
+          <el-option v-for="c in yOptions" :key="c" :value="c" :label="c" />
         </el-select>
       </div>
       <div v-if="isCorr" class="sp-field">
         <label>变量 X</label>
         <el-select v-model="testX" size="small" filterable clearable placeholder="选择列" style="width:100%">
-          <el-option v-for="c in numericCols.filter(c => c !== testY)" :key="c" :value="c" :label="c" />
+          <el-option v-for="c in xOptions" :key="c" :value="c" :label="c" />
         </el-select>
       </div>
       <div v-else class="sp-field">
         <label>分组变量</label>
         <el-select v-model="testGroup" size="small" filterable clearable placeholder="选择分组列" style="width:100%">
-          <el-option v-for="c in groupCols" :key="c" :value="c" :label="c" />
+          <el-option v-for="c in groupOptions" :key="c" :value="c" :label="c" />
         </el-select>
       </div>
       <div class="sp-actions">

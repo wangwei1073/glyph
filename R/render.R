@@ -55,36 +55,43 @@
   NULL
 }
 
+# 求值阶段挂一个临时图形设备：用户代码里常见 print(p) / plot(p)，此时若没有
+# 设备，R 会打开默认 pdf 设备，在当前工作目录留下 Rplots.pdf（Windows 中文
+# 还会刷 mbcsToSbcs 警告）。ragg 临时设备 UTF-8 友好，输出到临时文件后丢弃；
+# 没有 ragg 时退回 grDevices::png 临时文件。无论 expr 正常返回还是报错，
+# on.exit 都保证关闭设备并清理临时文件。
+.ggspec_with_dummy_device <- function(expr) {
+  dummy <- tempfile(fileext = ".png")
+  opened <- FALSE
+  on.exit({
+    if (opened) tryCatch(grDevices::dev.off(), error = function(e) NULL)
+    unlink(dummy)
+  }, add = TRUE)
+  opened <- tryCatch({
+    if (requireNamespace("ragg", quietly = TRUE)) {
+      ragg::agg_png(dummy, width = 200, height = 200, units = "px", res = 72, background = "white")
+    } else {
+      grDevices::png(dummy, width = 200, height = 200, units = "px", res = 72, bg = "white")
+    }
+    TRUE
+  }, error = function(e) FALSE)
+  if (!opened) {
+    # 兜底：空 PDF 设备不写文件，也避免回落到工作目录的 Rplots.pdf
+    opened <- tryCatch({
+      grDevices::pdf(file = NULL)
+      TRUE
+    }, error = function(e) FALSE)
+  }
+  force(expr)
+}
+
 # 渲染到文件，返回路径
 ggspec_render_file <- function(code, data_df, width = 800, height = 500, dpi = 150,
                                format = c("png", "svg", "pdf", "tiff", "emf")) {
   format <- match.arg(format)
   env <- .ggspec_eval_env(data_df)
-  # 求值阶段先挂一个临时图形设备。
-  # 用户代码里常见 print(p) / plot(p)，此时若没有设备，R 会打开默认 pdf 设备：
-  #   · 在 Windows + UTF-8 locale 下，中文会被判为无法转换，
-  #     刷出大量 "conversion failure ... in 'mbcsToSbcs'" 警告；
-  #   · 还会在进程工作目录留下一个 Rplots.pdf。
-  # 用 ragg 临时设备兜住（UTF-8 友好，输出到临时文件后丢弃）。
-  dummy <- tempfile(fileext = ".png")
-  dummy_open <- FALSE
-  tryCatch({
-    if (requireNamespace("ragg", quietly = TRUE)) {
-      ragg::agg_png(dummy, width = 200, height = 200, units = "px", res = 72, background = "white")
-      dummy_open <- TRUE
-    }
-  }, error = function(e) NULL)
-  on.exit({
-    if (dummy_open) tryCatch(grDevices::dev.off(), error = function(e) NULL)
-    unlink(dummy)
-  }, add = TRUE)
-
-  ev <- .ggspec_eval(code, env)
-  # 求值结束、拿到图对象后立刻关掉临时设备，后面正式渲染会另开一个
-  if (dummy_open) {
-    tryCatch(grDevices::dev.off(), error = function(e) NULL)
-    dummy_open <- FALSE
-  }
+  # 求值阶段套临时图形设备（返回时即关闭），正式渲染另开输出设备
+  ev <- .ggspec_with_dummy_device(.ggspec_eval(code, env))
   if (!is.null(ev$error)) {
     stop(structure(class = "ggplot_error", list(message = ev$error,
                                                 warnings = ev$warnings)))
@@ -228,10 +235,13 @@ file_move_to_cache <- function(path, dir) {
   fn
 }
 
-# 任意代码（原始代码模式）渲染
-ggspec_render_rawcode <- function(code, state, width, height, dpi, png_dir = NULL) {
+# 任意代码（原始代码模式）渲染。data_df 不传时沿用 state$raw_data（图库内部调用）；
+# 普通 /api/rawrender 由请求自己解析数据后显式传入，不再写共享的 state$raw_data，
+# 避免不同标签页的渲染互相覆盖数据。
+ggspec_render_rawcode <- function(code, state, width, height, dpi, png_dir = NULL,
+                                  data_df = state$raw_data) {
   t0 <- Sys.time()
-  rf <- ggspec_render_file(code, state$raw_data %||% NULL, width = width, height = height,
+  rf <- ggspec_render_file(code, data_df %||% NULL, width = width, height = height,
                            dpi = dpi, format = "png")
   png_val <- NULL; png_url <- NULL
   if (!is.null(png_dir)) {
@@ -319,8 +329,9 @@ ggspec_export_check <- function(spec, meta, state, width = 1600, height = 1000,
     return(list(ok = FALSE, issues = issues, info = info))
   }
 
-  # 构建图对象（与渲染/导出一致）；代码图按代码构建
-  plot <- tryCatch({
+  # 构建图对象（与渲染/导出一致）；代码图按代码构建。
+  # 求值期间代码里的 print(p)/plot(p) 也必须落到临时设备，不能污染工作目录。
+  plot <- tryCatch(.ggspec_with_dummy_device({
     if (is_code) {
       data_df <- tryCatch(ggspec_resolve_data(spec %||% list(), state), error = function(e) NULL)
       env <- .ggspec_eval_env(data_df)
@@ -334,7 +345,7 @@ ggspec_export_check <- function(spec, meta, state, width = 1600, height = 1000,
       if (!is.null(ev$error)) stop(ev$error)
       .ggspec_pick_plot(ev$result, env)
     }
-  }, error = function(e) e)
+  }), error = function(e) e)
   if (inherits(plot, "error") || is.null(plot)) {
     add("render", "fail", "图形无法生成", conditionMessage(plot))
     return(list(ok = FALSE, issues = issues, info = info))

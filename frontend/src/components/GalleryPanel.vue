@@ -117,12 +117,31 @@ async function openCode(p) {
   try {
     const res = await pins.openCode(p.id)
     if (res.type !== 'code') return
-    // 画布现在是代码图，不再对应任何 spec 条目
-    spec.sourcePinId = ''
-    spec.sourcePinLabel = ''
-    spec.last = { ...(spec.last || {}), ok: true, pngUrl: res.pngUrl || null, png: null,
-      code: res.code, warnings: [], messages: [], error: null, elapsed: 0,
-      renderedFromCode: true }
+    // 统一走 store：写显式代码模式意图 + 该条目的数据快照作用域（codePinId），
+    // 并立即作废在飞的旧渲染；画布不再对应任何 spec 条目。
+    spec.loadCodePin({ id: p.id, code: res.code || '', pngUrl: res.pngUrl || '' })
+    // /api/pins/open 返回保存时的数据上下文（source + prep 元数据）。
+    // 恢复它让左侧数据面板与后续「存入图库」跟这张代码图一致；
+    // 真正的 df 由后端按 pinId 快照提供，不依赖当前选择的数据集。
+    const savedSrc = res.data && res.data.source
+    // 保存的数据源若已被删除（例如上传数据被清理）就不恢复元数据，保留当前数据上下文；
+    // 画面本身仍由 pinId 快照渲染，不受影响。
+    const savedSrcUsable = !!savedSrc && (
+      savedSrc.type === 'dataset'
+        ? data.sources.some(s => s.type === 'dataset' && s.name === savedSrc.name)
+        : savedSrc.type === 'user'
+          ? data.sources.some(s => s.type === 'user' && s.name === String(savedSrc.id))
+          : false)
+    if (savedSrcUsable) {
+      try {
+        const applied = spec.applyCodePinData(res.data)
+        if (applied) {
+          const src = spec.spec.data.source
+          const key = src.type === 'dataset' ? `dataset:${src.name}` : `user:${src.id}`
+          if (data.sources.some(s => `${s.type}:${s.name}` === key)) await data.select(key)
+        }
+      } catch { /* 数据上下文恢复失败不影响代码图渲染（仍用 pinId 快照） */ }
+    }
     // 不再写 spec.pendingCode —— 避免自动填进高级页编辑器
     // 尺寸交给画布自适应：不覆盖 renderOpts，否则会把画幅钉死成存档时的值，
     // 导致后续拖窗口/改尺寸时图不跟着变（自适应失效）。
@@ -195,7 +214,7 @@ async function openSpec(p) {
   spec.sourcePinLabel = p.label
   // 图谱条目永远是单图，清掉可能残留的拼图状态与代码图标记
   spec.spec.combine = { ...(spec.spec.combine || {}), active: false, slots: [] }
-  if (spec.last) spec.last.renderedFromCode = false
+  // loadProject 已清掉旧代码图结果/代码模式状态（renderMode='spec'、codePinId=''）
 
   const key = src.type === 'dataset' ? `dataset:${src.name}` : `user:${src.id}`
   try {

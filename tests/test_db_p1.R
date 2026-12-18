@@ -54,6 +54,69 @@ ok("replace() 读函数不误伤",
    identical(.db_clean_sql("select replace(name, 'a', 'b') from t"),
              "select replace(name, 'a', 'b') from t"))
 
+## ---- SQL 守卫：P2-4 方言转义 / 副作用函数 / 合法字符串 ----
+bs <- "SELECT 'a\\'' INTO OUTFILE '/tmp/x' -- '"
+ok("拒绝 MySQL 反斜杠转义绕过 INTO OUTFILE",
+   inherits(tryCatch(.db_clean_sql(bs), error = function(e) e), "error"))
+ok("MySQL 方言同样拒绝反斜杠转义绕过",
+   inherits(tryCatch(.db_clean_sql(bs, "mysql"), error = function(e) e), "error"))
+ok("拒绝 MySQL 可执行注释 /*! ... */ 中的 INTO OUTFILE",
+   inherits(tryCatch(.db_clean_sql("SELECT 1 /*!50000 INTO OUTFILE '/tmp/x' */", "mysql"),
+                     error = function(e) e), "error"))
+ok("MySQL 反斜杠转义字符串不误伤",
+   identical(.db_clean_sql("select 'it\\'s; fine' as note", "mysql"),
+             "select 'it\\'s; fine' as note"))
+ok("字符串内分号不误伤",
+   identical(.db_clean_sql("select 'a;b' as x"), "select 'a;b' as x"))
+ok("字符串内写关键字不误伤",
+   identical(.db_clean_sql("select 'delete; update; drop' as note"),
+             "select 'delete; update; drop' as note"))
+dq <- "select $$a;b update drop$$ as note, $tag$another; setval(1)$tag$ as note2"
+ok("PG dollar-quoted 字符串中的分号/关键字不误伤", identical(.db_clean_sql(dq), dq))
+ok("PG 方言 dollar-quoted 字符串通过", identical(.db_clean_sql(dq, "postgres"), dq))
+commented <- "select 1 -- drop update\n, 2 as b"
+ok("注释里的关键字不误伤", identical(.db_clean_sql(commented), commented))
+
+side_fx <- c(
+  "SELECT pg_read_file('/etc/passwd')",
+  "SELECT pg_ls_dir('.')",
+  "SELECT pg_stat_file('x')",
+  "SELECT pg_read_binary_file('x')",
+  "SELECT lo_import('/etc/passwd')",
+  "SELECT lo_export(1234, '/tmp/x')",
+  "SELECT lo_create(0)",
+  "SELECT lo_unlink(1234)",
+  "SELECT * FROM dblink('dbname=x', 'select 1') AS t(a int)",
+  "SELECT dblink_exec('dbname=x', 'delete from t')",
+  "SELECT pg_terminate_backend(123)",
+  "SELECT pg_cancel_backend(123)",
+  "SELECT pg_reload_conf()",
+  "SELECT set_config('a', 'b', false)",
+  "SELECT nextval('seq1')",
+  "SELECT load_file('/etc/passwd')",
+  "SELECT pg_sleep(5)"
+)
+for (q in side_fx) {
+  ok(paste0("拒绝副作用 SELECT 函数: ", sub("^SELECT ", "", q)),
+     inherits(tryCatch(.db_clean_sql(q), error = function(e) e), "error"))
+}
+ok("字符串里的副作用函数名不误伤",
+   identical(.db_clean_sql("select * from t where note = 'pg_read_file; nextval; drop'"),
+             "select * from t where note = 'pg_read_file; nextval; drop'"))
+ok("双引号引用的副作用函数名也被拒绝",
+   inherits(tryCatch(.db_clean_sql('SELECT "pg_read_file"(\'/etc/passwd\')', "postgres"),
+                     error = function(e) e), "error"))
+ok("反引号引用的副作用函数名也被拒绝",
+   inherits(tryCatch(.db_clean_sql("SELECT `load_file`('/etc/passwd')", "mysql"),
+                     error = function(e) e), "error"))
+ok("PG E-string 中的分号不误伤",
+   identical(.db_clean_sql("SELECT E'it\\'s; ok' AS note", "postgres"),
+             "SELECT E'it\\'s; ok' AS note"))
+ok("双引号标识符里的关键字不误伤",
+   identical(.db_clean_sql('select "update" from t'), 'select "update" from t'))
+ok("反引号标识符里的关键字不误伤",
+   identical(.db_clean_sql("select `delete` from t"), "select `delete` from t"))
+
 ## ---- 标识符 ----
 ok("Postgres 双引号", identical(.db_ident("postgres", "a"), '"a"'))
 ok("MySQL 反引号", identical(.db_ident("mysql", "a"), "`a`"))

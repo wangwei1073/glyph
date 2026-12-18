@@ -6,10 +6,10 @@
 
 | 脚本 | 用途 |
 |---|---|
-| `make_geom_thumbs.R` | 重新生成 geom 示意图缩略图（改了默认主题/映射后跑一次，README 有说明） |
+| `make_geom_thumbs.R` | 重新生成 geom 示意图缩略图（改了默认主题/映射后跑一次，README 有说明）。先渲染到 temp 目录，仅发布成功 PNG；`--placeholders` 才生成占位图；有失败 exit 1 |
 | `manual_build.mjs` / `manual_shots*.mjs` / `manual_verify.mjs` | 生成用户手册（`docs/manual/`）：截图 → 组装 HTML/PDF |
-| `make_release.mjs` | 发布打包：`git archive` 干净源码树 + dist → `releases/glyph-<版本>.zip` |
-| `test_host.mjs` | 单独验证 DSH 插件宿主半（加载 → 控制服务 → Glyph 进程 → 自动 stop 退出） |
+| `make_release.mjs` | 发布打包：`git archive` 干净源码树 + dist → `releases/glyph-<版本>.zip`。默认拒绝 dirty 工作区，`--allow-dirty` 才跳过；校验 dist 新鲜度与 staging 无用户数据/token |
+| `test_host.mjs` | 单独验证 DSH 插件宿主半（加载 → 控制服务 → Glyph 进程 → 自动 stop 退出）；带 watchdog 与明确 exit code，`--negative` 测只读目录 fail-closed |
 | `shot_cdp.mjs` / `shot_html.mjs` | 通用截图工具：CDP 驱动无头 Edge 给运行中的界面 / 静态 HTML 截图 |
 
 ## 代码健康诊断（可复用）

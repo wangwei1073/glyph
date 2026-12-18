@@ -24,7 +24,7 @@
 
 ## 二、前置条件
 
-1. **R**（4.x）。安装后在命令行能跑 `Rscript --version`
+1. **R ≥ 4.2（推荐 4.6+）**。安装后在命令行能跑 `Rscript --version`
 2. **Glyph 仓库**（需要一个含 `run.R` 的目录）
 3. Glyph 所需 R 包：
 
@@ -148,22 +148,31 @@ curl -s -X POST http://127.0.0.1:4399/config \
 
 ## 四点五、安全模型
 
-控制服务能启动进程、执行 R 代码推送（`/push`），必须防止任意网页驱动它，做了三层：
+控制服务能启动进程、执行 R 代码推送（`/push`），必须防止任意网页驱动它，做了四层防护：
 
 1. **只绑 127.0.0.1** —— 外部机器连不上。
-2. **CORS 来源白名单** —— 只对 `file://`（Electron 渲染层，来源为 `null`）、
+2. **Origin 白名单** —— 只对 `file://`（Electron 渲染层，来源为 `null`）、
    `127.0.0.1` / `localhost`、以及配置文件 `allowedOrigins` 里的来源回 CORS 头。
-   公网页面读不到任何响应、POST 预检直接被拒。
-3. **token 校验** —— 所有路由要求 `x-glyph-token` 头。token 由宿主生成一次、
-   存在配置文件里；浏览器半没有文件系统权限，只能靠宿主**按模板生成** 
-   `lib/client.js` 把 token 交给它（源文件 `lib/client.template.js` 保持占位空串，
-   生成物已 gitignore，避免密钥进版本库）。token 绝不经 HTTP 提供，
-   因此被 CORS 放行的来源也拿不到它。若生成失败（只读安装目录等），
-   自动放弃 token 校验、退回仅 CORS 白名单模式（`/status` 里 `tokenEnforced: false`）。
+   `OPTIONS` 预检和之后的非预检请求都校验 Origin：公网页面读不到响应、预检被拒，
+   非白名单 Origin 的 GET/POST 即使带 token 也返回 403。
+3. **所有路由强制 token** —— 所有路径的 GET/POST 都要求 `x-glyph-token` 头，且与宿主当前 token 一致；
+   不存在无 token 的模式。token 由宿主生成一次、存在配置文件里；浏览器半没有文件系统权限，
+   只能靠宿主**按模板生成** `lib/client.js` 把 token 交给它（源文件 `lib/client.template.js`
+   保持占位空串，生成物已 gitignore，避免密钥进版本库）。token 绝不经 HTTP 提供，
+   因此被来源白名单放行的页面也拿不到它。
+4. **POST 必须是 `application/json`** —— `text/plain` 等浏览器跨站「简单请求」不触发预检，
+   但会在读取请求体前被 HTTP 415 拒绝；`readBody` 自身也只解析 JSON。
 
-另外，宿主以 `--heartbeat` 启动 Glyph 并每 10 秒 ping 一次：DSH 退出后心跳停止，
-Glyph 超过 120 秒没收到心跳会自行退出，不留孤儿 R 进程；停止时用 `taskkill /T /F`
-整树杀进程（R 会派生渲染/装包子进程，普通 kill 杀不干净）。
+**fail closed（只读安装目录等）**：宿主启动时必须把 token 写入 `plugin/lib/client.js`。
+若插件目录不可写、模板不匹配或写入失败，宿主**不会**放弃 token 校验：它拒绝启动控制服务
+和 Glyph 进程，把原因记入 `state.lastError`（`getStatus()` 中 `error` / `needsReload: true`），
+DSH 本身继续运行。右栏页签连接失败时会提示插件目录可能不可写或宿主尚未重新加载；
+把插件复制到可写目录并重新加载/重启 DSH 即可恢复。不会出现无鉴权的控制服务。
+
+另外，宿主以 `--heartbeat --heartbeat-timeout 120` 启动 Glyph 并每 10 秒 ping 一次 `/api/heartbeat`：
+DSH 退出后心跳停止，Glyph 超过 120 秒没收到心跳会自行退出，不留孤儿 R 进程；停止时用 `taskkill /T /F`
+整树杀进程（R 会派生渲染/装包子进程，普通 kill 杀不干净）。插件卸载/清理时控制服务也会关闭并释放端口；
+`node tools/test_host.mjs` 可验证控制服务关闭、fail closed 与鉴权/Content-Type 负向用例。
 
 ---
 
@@ -174,13 +183,16 @@ Glyph 超过 120 秒没收到心跳会自行退出，不留孤儿 R 进程；停
 3. 打开后应看到 Glyph 界面（数据 / 画布 / 设置三栏）
 4. 在对话里让 AI 给一段 R 代码，代码块右上角点 **推送** → 图形出现在 Glyph 页签里
 
-排查：
+排查（所有接口都需要 `x-glyph-token`，token 存在配置文件里）：
 
 ```bash
-curl -s http://127.0.0.1:4399/status
+TOKEN=$(node -p "require(require('os').homedir()+'/.dsh/glyph-plugin.json').token")
+curl -s http://127.0.0.1:4399/status -H "x-glyph-token: $TOKEN"
 ```
 
 返回里 `running` 为 true 即服务正常；`error` 字段会给出具体原因（找不到 run.R、找不到 Rscript、端口占用等）。
+若 `curl` 连不上：多半是插件目录不可写导致宿主 fail closed（没有启动控制服务），
+查看 DSH 日志或把插件复制到可写目录后重新加载。
 
 ---
 

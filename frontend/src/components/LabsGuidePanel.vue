@@ -36,8 +36,7 @@ function hasFont(key) {
   return !!(el && (el.props && Object.keys(el.props).length))
 }
 function setLab(key, v) {
-  if (!v || !String(v).trim()) delete spec.spec.labs[key]
-  else spec.spec.labs[key] = v
+  spec.setLab(key, v)
 }
 function labVal(key) { return spec.spec.labs[key] ?? '' }
 
@@ -49,9 +48,9 @@ const guideAes = computed(() => {
 })
 function guideOf(aes) { return spec.spec.guides[aes] ?? null }
 function setGuideType(aes, t) {
-  if (!t) delete spec.spec.guides[aes]
-  else if (['none', 'legend'].includes(t)) spec.spec.guides[aes] = t
-  else spec.spec.guides[aes] = { type: t, params: {} }
+  if (!t) spec.setGuide(aes, null)
+  else if (['none', 'legend'].includes(t)) spec.setGuide(aes, t)
+  else spec.setGuide(aes, { type: t, params: {} })
 }
 function guideParams(aes) {
   const g = guideOf(aes)
@@ -59,10 +58,7 @@ function guideParams(aes) {
   return meta.guideByName[g.type]?.params || []
 }
 function setGuideParam(aes, name, v) {
-  const g = spec.spec.guides[aes]
-  if (!g || typeof g === 'string') return
-  if (v === null) delete g.params[name]
-  else g.params[name] = v
+  spec.setGuideParam(aes, name, v)
 }
 </script>
 

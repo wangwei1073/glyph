@@ -164,11 +164,13 @@ npm run build      # 输出到 ../dist
 ### 发布打包
 
 ```bash
-node tools/make_release.mjs            # 构建前端并打包
-node tools/make_release.mjs --skip-build
+node tools/make_release.mjs                  # 检查工作区干净 → 构建前端 → 打包
+node tools/make_release.mjs --skip-build     # 复用已有 dist（会校验其不早于前端源码、引用资源齐全）
 ```
 
-产物输出到 `releases/glyph-<版本>.zip`。
+默认要求工作区干净（`git status --porcelain` 为空），否则拒绝打包；只在明确知情的本地调试时
+才可加 `--allow-dirty`（源码仍取自 `HEAD`，未提交改动不会入包，不建议发布该产物）。
+打包前还会校验最终内容不含用户数据、本机插件 token、依赖目录等，产物输出到 `releases/glyph-<版本>.zip`。
 
 ---
 
