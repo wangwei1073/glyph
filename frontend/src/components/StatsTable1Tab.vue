@@ -5,14 +5,22 @@ import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { table1Columns, table1Build, table1Export, downloadBlob } from '../api'
 import { copyText } from '../statsShared'
+import { createRequestGate } from '../statsRequest'
+import { table1DefaultVars } from '../table1Defaults'
+import { useDataStore } from '../stores/data'
 
 const props = defineProps({
   active: { type: Boolean, default: false },
   source: { type: Object, default: null },
   prep: { type: Object, default: () => ({}) },
   hasSource: { type: Boolean, default: false },
-  err: { type: String, default: '' }
+  err: { type: String, default: '' },
+  // 当前数据的列类型 [{ name, type }]（父组件传入；未传时回退 data store）
+  columns: { type: Array, default: () => [] }
 })
+const data = useDataStore()
+const table1ColumnInfo = computed(() =>
+  (Array.isArray(props.columns) && props.columns.length ? props.columns : (data.columns || [])))
 
 const t1Vars = defineModel('t1Vars', { type: Array, default: () => [] })
 const t1By = defineModel('t1By', { type: String, default: '' })
@@ -30,10 +38,17 @@ const t1Cols = ref({ all: [], groupable: [] })
 const t1StatOptions = ref([])
 const canT1 = computed(() => props.hasSource && t1Vars.value.length > 0)
 
-let t1Seq = 0
+// 实际生成请求的门卫（序号 + 输入指纹）：source/prep/变量/分组/统计量/选项任一变化都使在飞响应过期
+const t1RunKey = computed(() => JSON.stringify([
+  props.source, props.prep, t1Vars.value, t1By.value, t1Stat.value,
+  t1AddP.value, t1Overall.value, t1Digits.value
+]))
+const t1Gate = createRequestGate(() => t1RunKey.value)
+// 列选项探测独立序号/门卫（与 runT1 的拟生成门卫分开；输入=source/prep）
+const t1ColsGate = createRequestGate(() => JSON.stringify([props.source, props.prep]))
 async function loadT1Columns() {
   if (!props.hasSource) {
-    t1Seq++
+    t1ColsGate.cancel()
     t1Cols.value = { all: [], groupable: [] }
     t1StatOptions.value = []
     t1Vars.value = []
@@ -42,18 +57,22 @@ async function loadT1Columns() {
     tabError.value = ''
     return
   }
-  const token = ++t1Seq
+  const ticket = t1ColsGate.begin()
   tabError.value = ''
   try {
     const r = await table1Columns(props.source, props.prep)
-    if (token !== t1Seq) return
+    if (!t1ColsGate.isCurrent(ticket)) return
     t1Cols.value = { all: r.all || [], groupable: r.groupable || [] }
     t1StatOptions.value = r.stats || []
     t1Vars.value = t1Vars.value.filter(v => t1Cols.value.all.includes(v))
     if (t1By.value && !t1Cols.value.groupable.includes(t1By.value)) t1By.value = ''
-    if (!t1Vars.value.length) t1Vars.value = t1Cols.value.all.filter(v => v !== t1By.value)
+    if (!t1Vars.value.length) {
+      t1Vars.value = table1DefaultVars({
+        all: t1Cols.value.all, by: t1By.value, columns: table1ColumnInfo.value
+      })
+    }
   } catch (e) {
-    if (token !== t1Seq) return
+    if (!t1ColsGate.isCurrent(ticket)) return
     tabError.value = e.message
   }
 }
@@ -72,18 +91,33 @@ const t1Opts = () => ({
   addP: t1AddP.value, includeOverall: t1Overall.value, digits: t1Digits.value
 })
 
+// 输入变化：作废在飞生成（旧响应不得再写 result/tabError/loading），并清掉不再对应当前选项的旧结果
+watch(t1RunKey, () => {
+  t1Gate.cancel()
+  t1Running.value = false
+  t1CodeOpen.value = false
+  result.value = null
+  tabError.value = ''
+})
+
 async function runT1() {
   if (!canT1.value) { ElMessage.warning('请至少选择一个变量'); return }
+  const ticket = t1Gate.begin()
+  const opts = t1Opts()
+  opts.vars = (opts.vars || []).slice()
   t1Running.value = true
   tabError.value = ''
   try {
-    result.value = await table1Build(props.source, props.prep, t1Opts())
+    const res = await table1Build(props.source, props.prep, opts)
+    if (!t1Gate.isCurrent(ticket)) return
+    result.value = res
     t1CodeOpen.value = false
   } catch (e) {
+    if (!t1Gate.isCurrent(ticket)) return
     tabError.value = e.message
     result.value = null
   } finally {
-    t1Running.value = false
+    if (t1Gate.isLatest(ticket)) t1Running.value = false
   }
 }
 

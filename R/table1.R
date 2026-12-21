@@ -20,10 +20,47 @@
   .ggspec_t1_stats()[[1]]
 }
 
+# 日期/时间列当前不在基线表支持范围：尽早明确拒绝，避免 gtsummary 按其默认
+# 低基数规则悄悄当分类 n(%)，或 base 路径把日期均值/ SD 混排甚至直接报错。
+.ggspec_table1_reject_datetime <- function(sub, vars) {
+  if (!length(vars)) return(invisible(TRUE))
+  bad <- vars[vapply(vars, function(v) {
+    x <- sub[[v]]
+    inherits(x, "Date") || inherits(x, "POSIXt")
+  }, logical(1))]
+  if (length(bad)) {
+    stop(sprintf(paste0("基线表暂不支持日期/时间列：%s（Date/POSIXt）。",
+                        "请在「变量」中取消选择这些列，或先将其转换为 factor（分类）或数值后再生成；",
+                        "未做任何静默分类或数值化"),
+                 paste(bad, collapse = "、")), call. = FALSE)
+  }
+  invisible(TRUE)
+}
+
+# 两个引擎共用的分类检验选择：完整观测的 r×c 表期望频数均 >= 5 时用未特别指定的
+# stats::chisq.test（2×2 保留 Yates，与 base 引擎一致），否则 Fisher 精确检验。
+.ggspec_t1_cat_test_name <- function(x, g) {
+  ok <- !is.na(x) & !is.na(g)
+  tab <- table(as.character(x[ok]), as.character(g[ok]))
+  if (nrow(tab) < 2L || ncol(tab) < 2L) return("chisq.test")
+  ex <- tryCatch(suppressWarnings(stats::chisq.test(tab)$expected), error = function(e) NULL)
+  if (!is.null(ex) && any(ex < 5)) "fisher.test" else "chisq.test"
+}
+
+# 两个引擎共用的 p 值格式：<0.001 / 三位小数 / 非有限记 "—"
+.ggspec_t1_p_text <- function(p) {
+  vapply(p, function(z) {
+    z <- suppressWarnings(as.numeric(z))
+    if (length(z) != 1L || is.na(z) || !is.finite(z)) return("—")
+    if (z < 0.001) "<0.001" else format(round(z, 3), nsmall = 3, trim = TRUE)
+  }, character(1), USE.NAMES = FALSE)
+}
+
 # 每个分析变量的显式 gtsummary 类型：
 # 数值列（含 1–9 个不同整数的评分/计数）一律 continuous；
 # 因子/字符/逻辑列才是 categorical。
 .ggspec_table1_types <- function(sub, vars) {
+  .ggspec_table1_reject_datetime(sub, vars)
   out <- list()
   for (v in vars) {
     x <- sub[[v]]
@@ -31,6 +68,68 @@
       out[[v]] <- "categorical"
     } else if (is.numeric(x) && !inherits(x, c("Date", "POSIXt"))) {
       out[[v]] <- "continuous"
+    }
+  }
+  out
+}
+
+# gtsummary::add_p 的显式检验映射：与 base 引擎的预设策略逐变量一致，
+# 不再使用 gtsummary 默认的 Wilcoxon/Kruskal 自动选择。
+.ggspec_table1_ptests <- function(sub, vars, by, types) {
+  out <- character(0)
+  if (!nzchar(by)) return(out)
+  byv <- sub[[by]]
+  n_by <- length(unique(as.character(byv[!is.na(byv)])))
+  for (v in vars) {
+    tt <- types[[v]] %||% ""
+    if (identical(tt, "continuous")) {
+      out[[v]] <- if (n_by == 2L) "t.test" else "oneway.test"
+    } else if (identical(tt, "categorical")) {
+      out[[v]] <- .ggspec_t1_cat_test_name(sub[[v]], byv)
+    }
+  }
+  out
+}
+
+# 退化变量识别：两引擎共用同一规则，退化时不做检验、p=NA（显示 —），
+# 但仍须在 pValues 中保留每个变量的键（值为 NA），诊断写入 warnings/notes。
+# 退化包括：分组变量有效水平 <2；变量观测水平 <2（单水平分类/常量数值）；
+# 连续变量某组有效观测 <2、或各组内均无方差；分类变量某组没有有效观测。
+.ggspec_table1_degenerate_vars <- function(sub, vars, by, types) {
+  out <- character(0)
+  if (!length(vars) || !nzchar(by) || !by %in% names(sub)) return(out)
+  byv <- sub[[by]]
+  by_ok <- !is.na(byv)
+  g_all <- as.character(byv[by_ok])
+  glev <- unique(g_all)
+  if (length(glev) < 2L) {
+    reason <- sprintf("分组变量 %s 的有效水平不足 2 个", by)
+    for (v in vars) out[[v]] <- reason
+    return(out)
+  }
+  for (v in vars) {
+    x <- sub[[v]]
+    ok <- !is.na(x) & by_ok
+    if (length(unique(as.character(x[ok]))) < 2L) {
+      out[[v]] <- sprintf("变量 %s 的观测水平不足 2 个（常量/单水平）", v)
+      next
+    }
+    go <- as.character(byv[ok])
+    gcount <- table(factor(go, levels = glev))
+    tt <- types[[v]] %||% ""
+    if (identical(tt, "continuous")) {
+      if (any(gcount < 2L)) {
+        out[[v]] <- sprintf("变量 %s 在某分组内有效观测不足 2 个", v)
+        next
+      }
+      vv <- tapply(as.numeric(x[ok]), go, function(z) stats::var(z))
+      if (all(!is.finite(vv) | vv <= 0)) {
+        out[[v]] <- sprintf("变量 %s 在各分组内均为常量（方差为 0）", v)
+      }
+    } else if (identical(tt, "categorical")) {
+      if (any(gcount < 1L)) {
+        out[[v]] <- sprintf("变量 %s 在某分组内没有有效观测", v)
+      }
     }
   }
   out
@@ -87,6 +186,7 @@
   sub <- sub[, keep, drop = FALSE]
   vars <- intersect(vars, names(sub))
   if (!length(vars)) stop("所选变量全部为空")
+  .ggspec_table1_reject_datetime(sub, vars)
 
   # 仅逻辑/字符变量按分类处理；数值分析变量保持 numeric（不被低基数强制转因子）
   for (v in vars) {
@@ -120,6 +220,10 @@
     if (!nrow(sub)) stop("分组变量全部缺失，无法生成基线表")
   }
   types <- .ggspec_table1_types(sub, vars)
+  ptests <- .ggspec_table1_ptests(sub, vars, by, types)
+  deg <- if (isTRUE(addP) && nzchar(by)) {
+    .ggspec_table1_degenerate_vars(sub, vars, by, types)
+  } else character(0)
   # 版本差异：include 用 all_of() 包一层可兼容各版本 tidyselect；
   # missing 的合法取值为 "ifany" / "no" / "always"（不是 if_any）
   args <- list(data = sub, include = vars)
@@ -140,10 +244,49 @@
 
   # add_p / add_overall 是 gtsummary 的后置管道函数，不是 tbl_summary 的参数
   p_error <- NULL
+  raw_pv <- numeric(0)
+  warnings_acc <- character(0)
   if (isTRUE(addP) && nzchar(by)) {
+    # 每个变量都先保留键；退化变量保持 NA，add_p 未能给出的变量也仍是 NA
+    raw_pv <- stats::setNames(rep(NA_real_, length(vars)), vars)
+    add_args <- list(tb)
+    if (length(ptests)) add_args$test <- as.list(ptests)
+    # 展示格式也与 base 对齐（否则 gtsummary 默认只保留 1 位有效数字）
+    add_args$pvalue_fun <- .ggspec_t1_p_text
     tb <- tryCatch(
-      suppressWarnings(gtsummary::add_p(tb)),
+      withCallingHandlers(
+        do.call(gtsummary::add_p, add_args),
+        warning = function(w) {
+          warnings_acc <<- c(warnings_acc, conditionMessage(w))
+          invokeRestart("muffleWarning")
+        },
+        message = function(m) {
+          warnings_acc <<- c(warnings_acc, conditionMessage(m))
+          invokeRestart("muffleMessage")
+        }),
       error = function(e) { p_error <<- conditionMessage(e); tb })
+    if (is.null(p_error)) {
+      vals <- tryCatch({
+        body_tb <- tb$table_body
+        keep <- !is.na(body_tb$p.value)
+        vals <- stats::setNames(as.numeric(body_tb$p.value[keep]),
+                                as.character(body_tb$variable[keep]))
+        vals[!duplicated(names(vals))]
+      }, error = function(e) numeric(0))
+      for (nm in intersect(names(vals), names(raw_pv))) raw_pv[[nm]] <- as.numeric(vals[[nm]])
+      # 退化变量一律无检验 p=NA
+      if (length(deg)) raw_pv[names(deg)] <- NA_real_
+    }
+    # 展示层也强制退化变量为 NA（pvalue_fun 输出 —），即便 add_p 对某退化变量
+    # 仍返回了数值也不采用。
+    if (length(deg)) {
+      try({
+        if ("p.value" %in% names(tb$table_body)) {
+          deg_rows <- as.character(tb$table_body$variable) %in% names(deg)
+          if (any(deg_rows)) tb$table_body$p.value[deg_rows] <- NA_real_
+        }
+      }, silent = TRUE)
+    }
   }
   if (isTRUE(includeOverall) && nzchar(by)) {
     tb <- tryCatch(suppressWarnings(gtsummary::add_overall(tb)), error = function(e) tb)
@@ -178,11 +321,19 @@
              sprintf("连续变量：%s；分类变量：n (%%)", st$label),
              "缺失值按变量单独统计（显示为 Unknown）")
   if (isTRUE(addP) && nzchar(by)) {
-    notes <- c(notes, "p 值由 gtsummary 自动选择检验方法（连续用 t/秩和，分类用卡方/Fisher）")
+    notes <- c(notes, "p 值与 base 实现同口径：两组连续用 Welch t 检验、多组用 Welch 单因素方差分析（oneway.test）；分类用卡方（期望频数 <5 时用 Fisher）")
+    if (length(deg)) {
+      notes <- c(notes, "以下退化变量未做检验，p 记为 NA（表格显示 —）：")
+      for (v in names(deg)) notes <- c(notes, sprintf("· %s：%s", v, deg[[v]]))
+    }
     if (!is.null(p_error)) {
       notes <- c(notes, sprintf("未能生成 p 值：%s", p_error))
     }
   }
+  warn_lines <- c(unname(deg), warnings_acc,
+                  if (!is.null(p_error)) p_error else character(0))
+  warn_lines <- trimws(unlist(strsplit(warn_lines, "\n", fixed = TRUE), use.names = FALSE))
+  warn_lines <- unique(warn_lines[nzchar(warn_lines)])
 
   list(
     ok = TRUE,
@@ -194,10 +345,11 @@
     statId = st$id,
     n = nrow(sub),
     groups = as.list(if (nzchar(by)) unique(as.character(sub[[by]][!is.na(sub[[by]])])) else character(0)),
+    pValues = as.list(raw_pv),
     notes = as.list(notes),
-    warnings = as.list(if (is.null(p_error)) character(0) else p_error),
+    warnings = as.list(warn_lines),
     code = paste(.ggspec_table1_code(vars, by, st, addP, includeOverall, digits,
-                                     types = types), collapse = "\n")
+                                     types = types, tests = ptests), collapse = "\n")
   )
 }
 
@@ -217,6 +369,8 @@
     if (is.character(x) || is.logical(x)) sub[[v]] <- factor(x)
   }
   types <- .ggspec_table1_types(sub, vars)
+  ptests <- if (grouped && isTRUE(addP)) .ggspec_table1_ptests(sub, vars, by, types) else character(0)
+  deg <- if (grouped && isTRUE(addP)) .ggspec_table1_degenerate_vars(sub, vars, by, types) else character(0)
 
   fmt_num <- function(x, nd) {
     if (!is.finite(x)) return("—")
@@ -248,16 +402,16 @@
     }
   }
 
-  # 组间 p 值
-  p_for <- function(x) {
-    if (!grouped) return(NA_character_)
+  # 组间 p 值（数值版；展示文本统一走 .ggspec_t1_p_text）
+  p_for_num <- function(x) {
+    if (!grouped) return(NA_real_)
     ok <- !is.na(x) & !is.na(sub[[by]])
     x2 <- x[ok]; g2 <- as.character(sub[[by]][ok])
-    if (length(unique(g2)) < 2) return("—")
-    p <- tryCatch({
+    if (length(unique(g2)) < 2) return(NA_real_)
+    tryCatch({
       if (is.factor(x2)) {
-        tab <- table(x2, g2)
-        # 期望频数过小用 Fisher
+        tab <- table(as.character(x2), g2)
+        # 期望频数过小用 Fisher；否则用 stats::chisq.test 默认（2×2 保留 Yates）
         ex <- suppressWarnings(stats::chisq.test(tab)$expected)
         if (any(ex < 5)) stats::fisher.test(tab)$p.value else
           suppressWarnings(stats::chisq.test(tab)$p.value)
@@ -265,14 +419,18 @@
         if (length(unique(g2)) == 2) {
           stats::t.test(x2 ~ factor(g2))$p.value
         } else {
-          summary(stats::aov(x2 ~ factor(g2)))[[1]][["Pr(>F)"]][1]
+          stats::oneway.test(x2 ~ factor(g2))$p.value
         }
       }
     }, error = function(e) NA_real_)
-    if (!is.finite(p)) "—" else if (p < 0.001) "<0.001" else format(round(p, 3), nsmall = 3, trim = TRUE)
+  }
+  p_for <- function(x) {
+    if (!grouped) return("—")
+    .ggspec_t1_p_text(p_for_num(x))
   }
 
   rows <- list()
+  pvalues <- list()
   for (v in vars) {
     x <- sub[[v]]
     row <- list(特征 = v)
@@ -282,7 +440,16 @@
         row[[g]] <- stat_one(xi)
       }
       if (isTRUE(includeOverall)) row[["合计"]] <- stat_one(x)
-      if (isTRUE(addP)) row[["p 值"]] <- p_for(x)
+      if (isTRUE(addP)) {
+        if (v %in% names(deg)) {
+          pvalues[[v]] <- NA_real_
+          row[["p 值"]] <- "—"
+        } else {
+          pv <- p_for_num(x)
+          pvalues[[v]] <- pv
+          row[["p 值"]] <- p_for(x)
+        }
+      }
     } else {
       row[["合计"]] <- stat_one(x)
     }
@@ -298,7 +465,11 @@
     notes <- c(notes, sprintf("分组缺失的 %d 行已排除（不计入分组、p 值与合计）", missing_by))
   }
   if (isTRUE(addP) && grouped) {
-    notes <- c(notes, "p 值：两组连续用 t 检验、多组用方差分析；分类用卡方（期望频数 <5 时用 Fisher）")
+    notes <- c(notes, "p 值：两组连续用 Welch t 检验、多组用 Welch 单因素方差分析（oneway.test）；分类用卡方（期望频数 <5 时用 Fisher）")
+    if (length(deg)) {
+      notes <- c(notes, "以下退化变量未做检验，p 记为 NA（表格显示 —）：")
+      for (v in names(deg)) notes <- c(notes, sprintf("· %s：%s", v, deg[[v]]))
+    }
   }
 
   list(
@@ -311,16 +482,17 @@
     statId = st$id,
     n = nrow(sub),
     groups = as.list(grp_levels),
+    pValues = pvalues,
     notes = as.list(notes),
-    warnings = list(),
+    warnings = as.list(if (length(deg)) unname(deg) else character(0)),
     code = paste(.ggspec_table1_code(vars, by, st, addP, includeOverall, digits,
-                                     types = types), collapse = "\n")
+                                     types = types, tests = ptests), collapse = "\n")
   )
 }
 
 ## ---- 可复现代码 -------------------------------------------------------------
 .ggspec_table1_code <- function(vars, by, st, addP, includeOverall, digits,
-                                types = NULL) {
+                                types = NULL, tests = NULL) {
   v <- paste(r_string(vars), collapse = ", ")
   lines <- character(0)
   if (.ggspec_has_pkg("gtsummary")) {
@@ -340,9 +512,24 @@
     }
     lines <- c(lines, "  missing = \"ifany\")")
     if (isTRUE(addP) && nzchar(by)) {
+      lines <- c(lines, "if (requireNamespace(\"stringr\", quietly = TRUE)) {")
       lines <- c(lines,
-        "if (requireNamespace(\"stringr\", quietly = TRUE)) {",
-        "  tbl <- gtsummary::add_p(tbl)",
+        "  p_fmt <- function(p) vapply(p, function(z) {",
+        "    z <- suppressWarnings(as.numeric(z))",
+        "    if (length(z) != 1L || is.na(z) || !is.finite(z)) return(\"—\")",
+        "    if (z < 0.001) \"<0.001\" else format(round(z, 3), nsmall = 3, trim = TRUE)",
+        "  }, character(1), USE.NAMES = FALSE)")
+      if (!is.null(tests) && length(tests)) {
+        lines <- c(lines,
+          "  tbl <- suppressWarnings(suppressMessages(gtsummary::add_p(tbl,",
+          sprintf("    test = stats::setNames(list(%s), c(%s)),",
+                  paste(vapply(tests, r_string, character(1)), collapse = ", "),
+                  paste(vapply(names(tests), r_string, character(1)), collapse = ", ")),
+          "    pvalue_fun = p_fmt)))")
+      } else {
+        lines <- c(lines, "  tbl <- suppressWarnings(suppressMessages(gtsummary::add_p(tbl, pvalue_fun = p_fmt)))")
+      }
+      lines <- c(lines,
         "} else {",
         "  message(\"跳过 p 值：gtsummary::add_p() 需要 stringr 包\")",
         "}")

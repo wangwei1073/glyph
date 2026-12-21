@@ -136,9 +136,10 @@ ok("向导非语法表头生成管线不报错", !inherits(gen_wiz, "error"))
 if (!inherits(gen_wiz, "error")) {
   ok("生成 aes 使用反引号", grepl("aes(x = `blood pressure`, y = `outcome y`, colour = `grp`)",
                                gen_wiz$code, fixed = TRUE))
-  ok("内联 data.frame 使用反引号且保留列名",
-     grepl("`blood pressure` = c(", gen_wiz$code, fixed = TRUE) &&
-       grepl("check.names = FALSE", gen_wiz$code, fixed = TRUE))
+  ok("内联数据用安全 structure 构造且保留原始列名",
+     grepl("structure(list(", gen_wiz$code, fixed = TRUE) &&
+       grepl('names = c("blood pressure", "outcome y", "grp")',
+             gen_wiz$code, fixed = TRUE))
   evw <- eval_code_df(gen_wiz$code)
   ok("向导展示代码可 eval 且列名不变",
      is.null(evw$error) && identical(names(evw$df), c("blood pressure", "outcome y", "grp")))
@@ -223,7 +224,8 @@ ged <- tryCatch(ggspec_pipeline(spec_ed, META, STATE), error = function(e) e)
 if (!inherits(ged, "error")) {
   ok("编辑代码对目标列/新增行列名安全转义",
      grepl("df[[\"blood pressure\"]]", ged$code, fixed = TRUE) &&
-       grepl("check.names = FALSE", ged$code, fixed = TRUE) &&
+       grepl('names = c("blood pressure", "outcome y", "group label", ".gg_rid")',
+             ged$code, fixed = TRUE) &&
        grepl("df[[\"group label\"]] <- NULL", ged$code, fixed = TRUE))
 }
 EditStore$clear(ed_key)
@@ -508,6 +510,8 @@ if (requireNamespace("RSQLite", quietly = TRUE)) {
   ok("SQLite 提交后临时文件也会清理",
      !file.exists(sp) && is.null(IMPORT_STATE$sessions[[ss$token]]) && cs$info$nrow == 3L)
   unlink(dbp)
+} else {
+  cat("[SKIP] RSQLite 未安装，跳过 SQLite 提交后临时文件清理用例\n")
 }
 
 cat("\n--- P2-7 空种子抽样可复现且与展示代码一致 ---\n")
@@ -558,6 +562,279 @@ ok("remove 正常删除已存在 id", !file.exists(vf) && is.null(DataStore$info
 DataStore$remove(id_valid)
 ok("重复 remove 不报错也不删别的文件", file.exists(victim_parent))
 unlink(c(victim_parent, victim_dir, victim_id))
+
+cat("\n--- 复审修复：分面非语法列名 ---\n")
+d_fac <- data.frame(`blood pressure` = c(120, 130, 140, 150),
+                    `outcome y` = c(1, 2, 3, 4), grp = c("A", "B", "A", "B"),
+                    check.names = FALSE, stringsAsFactors = FALSE)
+id_fac <- DataStore$add(ggspec_with_rid(d_fac), "分面非语法")
+for (fc in list(list(label = "facet_wrap", facet = list(type = "wrap", vars = list("blood pressure"), params = list())),
+                list(label = "facet_grid", facet = list(type = "grid", rows = list("grp"),
+                                                        cols = list("outcome y"), params = list())))) {
+  aes_f <- list(x = list(map = "blood pressure"), y = list(map = "outcome y"))
+  sp_f <- list(data = list(source = list(type = "user", id = id_fac)),
+               facet = fc$facet, layers = list(layer(aes = aes_f)))
+  gen_f <- tryCatch(spec_to_code(sp_f, META, STATE), error = function(e) e)
+  ok(paste(fc$label, "生成不报错"), !inherits(gen_f, "error"))
+  if (!inherits(gen_f, "error")) {
+    ok(paste(fc$label, "列名安全加反引号"),
+       grepl("vars(`blood pressure`)", gen_f$code, fixed = TRUE) ||
+         grepl("vars(`outcome y`)", gen_f$code, fixed = TRUE))
+    ev_f <- eval_code_df(gen_f$eval_code, df = d_fac)
+    ok(paste(fc$label, "生成代码可解析求值"), is.null(ev_f$error))
+    rp_f <- tryCatch(ggspec_render_preview(sp_f, META, STATE, width = 240, height = 180, dpi = 72),
+                     error = function(e) e)
+    ok(paste(fc$label, "非语法列名可真实渲染"), !inherits(rp_f, "error") && isTRUE(rp_f$ok))
+  }
+}
+ok("分面表达式保持原样",
+   identical(.facet_call(list(type = "wrap", vars = list(list(expr = "factor(grp)")), params = list()), META),
+             "facet_wrap(facets = vars(factor(grp)))"))
+ok("分面纯字符串一律按列名反引号（含 . / ~grp）",
+   identical(.facet_call(list(type = "grid", rows = list(".", "~grp"), cols = list("grp"), params = list()), META),
+             "facet_grid(rows = vars(`.`, `~grp`), cols = vars(`grp`))"))
+
+cat("\n--- 复审修复：collect/严格引擎受控求值环境（df / nrow(df)） ---\n")
+d_env <- data.frame(x = 1:5, y = c(10, 20, 30, 40, 50))
+id_env <- DataStore$add(ggspec_with_rid(d_env), "环境一致")
+env_cases <- list(
+  list(label = "filter 引用 df$x", prep = list(filter = "df$x > 2")),
+  list(label = "mutate 引用 df$x", prep = list(mutate = list(list(name = "z", expr = "df$x * 2")))),
+  list(label = "types 后 mutate 引用 df$x",
+       prep = list(types = list(list(name = "x", type = "num")),
+                   mutate = list(list(name = "z", expr = "df$x + 1")))),
+  list(label = "outlier drop 后 nrow(df) 指向当前数据",
+       prep = list(outliers = list(list(name = "x", method = "z", k = 0.1, action = "drop")),
+                   mutate = list(list(name = "n", expr = "nrow(df)"))))
+)
+for (ec in env_cases) {
+  sp_e <- list(data = c(list(source = list(type = "user", id = id_env)), ec$prep),
+               layers = list(layer(aes = list(x = list(map = "x"), y = list(map = "y")))))
+  actual_e <- tryCatch(ggspec_resolve_data(sp_e, STATE), error = function(e) e)
+  gen_e <- tryCatch(spec_to_code(sp_e, META, STATE), error = function(e) e)
+  ok(paste(ec$label, "：渲染数据不报错"), !inherits(actual_e, "error"))
+  ok(paste(ec$label, "：生成无 prepErrors"),
+     !inherits(gen_e, "error") && length(gen_e$prepErrors) == 0L)
+  if (!inherits(actual_e, "error") && !inherits(gen_e, "error")) {
+    actual_e$.gg_rid <- NULL
+    ev_e <- eval_code_df(gen_e$code)
+    ok(paste(ec$label, "：生成代码与渲染数据一致"),
+       is.null(ev_e$error) && same_df(actual_e, ev_e$df))
+  }
+}
+sm_env <- data_prep_summary(d_env, list(filter = "df$x > 2"))
+ok("摘要引用 df$x 无错误且代码含筛选", length(sm_env$prepErrors) == 0L &&
+     any(grepl("with(df, df$x > 2)", sm_env$code, fixed = TRUE)) &&
+     any(grepl("df <- df[.gg_filter_val & !is.na(.gg_filter_val), , drop = FALSE]", sm_env$code, fixed = TRUE)))
+
+cat("\n--- 复审修复：内联数据列名与 data.frame 形参冲突 ---\n")
+for (bad in c("row.names", "check.names", "stringsAsFactors", "check.rows", "fix.empty.names")) {
+  d_form <- data.frame(x = 1:4, stringsAsFactors = FALSE)
+  d_form[[bad]] <- if (identical(bad, "row.names")) 11:14 else
+    if (identical(bad, "stringsAsFactors")) c("a", "b", "c", "d") else c(TRUE, FALSE, TRUE, FALSE)
+  d_form <- ggspec_with_rid(d_form)
+  id_form <- DataStore$add(d_form, paste("内联形参", bad))
+  sp_form <- spec_of(list(type = "user", id = id_form),
+                     list(layer(aes = list(x = list(map = "x"), y = list(map = bad)))))
+  gen_form <- tryCatch(spec_to_code(sp_form, META, STATE), error = function(e) e)
+  ev_form <- if (inherits(gen_form, "error")) list(error = conditionMessage(gen_form)) else eval_code_df(gen_form$code)
+  ok(paste("内联列", bad, "不冲突且值一致"),
+     is.null(ev_form$error) && same_df(d_form[, c("x", bad)], ev_form$df))
+}
+
+cat("\n--- 复审修复：rowIns 形参冲突 / NULL 与缺失列 / 显式空串 ---\n")
+d_ri <- data.frame(num = c(1.5, 2.5), flag = c(TRUE, FALSE), txt = c("u", "v"),
+                   fac = factor(c("u", "v"), levels = c("u", "v")), stringsAsFactors = FALSE)
+names(d_ri) <- c("row.names", "check.names", "txt", "fac")
+id_ri <- DataStore$add(ggspec_with_rid(d_ri), "rowIns形参与空值")
+key_ri <- paste0("user:", id_ri)
+EditStore$clear(key_ri)
+for (op in list(
+  list(kind = "rowIns", values = list(`row.names` = 3.5, `check.names` = TRUE, fac = "new")),
+  list(kind = "rowIns", values = list(`row.names` = 4.5, `check.names` = FALSE, txt = NULL, fac = "v")),
+  list(kind = "rowIns", values = list(`row.names` = 5.5, `check.names` = TRUE, txt = "", fac = "new2"))))
+  EditStore$add(key_ri, op)
+sp_ri <- spec_of(list(type = "user", id = id_ri),
+                 list(layer(aes = list(x = list(map = "txt"), y = list(map = "row.names")))))
+act_ri <- tryCatch(ggspec_resolve_data(sp_ri, STATE), error = function(e) e)
+gen_ri <- tryCatch(spec_to_code(sp_ri, META, STATE), error = function(e) e)
+ok("rowIns 形参与空值：渲染路径成功", !inherits(act_ri, "error"))
+ok("rowIns 形参与空值：生成无 prepErrors", !inherits(gen_ri, "error") && length(gen_ri$prepErrors) == 0L)
+if (!inherits(act_ri, "error") && !inherits(gen_ri, "error")) {
+  ev_ri <- eval_code_df(gen_ri$code)
+  ok("rowIns 形参与空值：生成代码可执行", is.null(ev_ri$error))
+  if (is.null(ev_ri$error)) {
+    ok("rowIns 行数/内部锚/全部列保持", nrow(ev_ri$df) == 5L &&
+         identical(ev_ri$df$.gg_rid, 1:5) &&
+         identical(ev_ri$df$txt, c("u", "v", "", "", NA_character_)))
+    ok("rowIns 因子新水平保持", is.factor(ev_ri$df$fac) &&
+         identical(levels(ev_ri$df$fac), c("u", "v", "new", "new2")) &&
+         identical(as.character(ev_ri$df$fac), c("u", "v", "new", "v", "new2")))
+    ok("rowIns 形参冲突/NULL/缺失列/显式空串：same_df", same_df(act_ri, ev_ri$df))
+    ok("rowIns 不再生成命名形参式 data.frame(...)", !grepl("data.frame(", gen_ri$code, fixed = TRUE) &&
+         grepl("structure(list(", gen_ri$code, fixed = TRUE))
+  }
+}
+EditStore$clear(key_ri)
+
+cat("\n--- 复审修复：文本拆分目标列覆盖源列 ---\n")
+d_sp <- data.frame(x = c("a-b", "c-d", "e"), z = 1:3, stringsAsFactors = FALSE)
+prep_sp <- list(text = list(list(name = "x", op = "split", sep = "-", into1 = "x", into2 = "y")))
+act_sp <- data_prepare(d_sp, prep_sp)
+check_collect_parity("split into1==源列 collect == 引擎", d_sp, prep_sp)
+ok("split into1==源列 y 取自原始源列", identical(act_sp$y, c("b", "d", NA_character_)))
+d_same <- data.frame(x = c("a-b", "c-d", "e"), z = 1:3, stringsAsFactors = FALSE)
+prep_same <- list(text = list(list(name = "x", op = "split", sep = "-", into1 = "x", into2 = "x")))
+check_collect_parity("split into1==into2==源列 collect == 引擎", d_same, prep_same)
+
+cat("\n--- 复审修复：collect 错误进入 spec_to_code prepErrors/warnings，无孤立 set.seed ---\n")
+d_pe <- ggspec_with_rid(data.frame(x = 1:4, y = c(10, 20, 30, 40)))
+id_pe <- DataStore$add(d_pe, "准备错误传播")
+pe_cases <- list(
+  list(label = "mutate 报错后仍筛选", prep = list(mutate = list(list(name = "z", expr = "does_not_exist(x)")), filter = "x > 1")),
+  list(label = "非 logical 筛选 + 显式种子", prep = list(filter = "x", dedupEnabled = TRUE, dedupCols = list("x"), sample = 1, seed = 1)),
+  list(label = "filter 求值报错 + 后续 mutate", prep = list(filter = "missing_col > 1", mutate = list(list(name = "z", expr = "x * 2")))),
+  list(label = "错误筛选 + 默认种子", prep = list(sample = 2, seed = NULL, filter = "missing_col > 1"))
+)
+for (pc in pe_cases) {
+  sp_pe <- list(data = c(list(source = list(type = "user", id = id_pe)), pc$prep), layers = list(layer()))
+  gen_pe <- tryCatch(spec_to_code(sp_pe, META, STATE), error = function(e) e)
+  ok(paste(pc$label, "：返回 prepErrors"),
+     !inherits(gen_pe, "error") && is.character(gen_pe$prepErrors) && length(gen_pe$prepErrors) >= 1L)
+  if (!inherits(gen_pe, "error")) {
+    ok(paste(pc$label, "：warnings 同步包含 prepErrors"), identical(gen_pe$warnings, gen_pe$prepErrors))
+    ok(paste(pc$label, "：无孤立 set.seed"),
+       !any(grepl("^\\s*set\\.seed\\(", strsplit(gen_pe$code, "\n")[[1]])))
+    sm_pe <- data_prep_summary(d_pe, pc$prep)
+    ok(paste(pc$label, "：摘要 prepErrors 与 spec_to_code 一致"), identical(sm_pe$prepErrors, gen_pe$prepErrors))
+  }
+}
+gen_ok <- spec_to_code(list(
+  data = list(source = list(type = "user", id = id_pe), filter = "x > 1"),
+  layers = list(layer())), META, STATE)
+ok("正常准备 prepErrors 为空 character", is.character(gen_ok$prepErrors) && length(gen_ok$prepErrors) == 0L)
+ok("spec_to_code 代码首行 library(ggplot2)",
+   identical(strsplit(gen_ok$code, "\n", fixed = TRUE)[[1]][1], "library(ggplot2)"))
+
+cat("\n--- 2026-12-21：df 隐藏 .gg_rid（ncol/length/names/df$.gg_rid）引擎 vs 内联 vs bundle ---\n")
+d_hid <- data.frame(a = 1:3, b = c(4, 5, 6), stringsAsFactors = FALSE)
+prep_hid <- list(mutate = list(
+  list(name = "k", expr = "ncol(df)"),
+  list(name = "ln", expr = "length(df)"),
+  list(name = "nm", expr = "paste(names(df), collapse = '|')"),
+  list(name = "no_rid", expr = "is.null(df$.gg_rid)")
+))
+id_hid <- DataStore$add(ggspec_with_rid(d_hid), "隐藏锚列语义")
+sp_hid <- spec_of(list(type = "user", id = id_hid),
+                  list(layer(aes = list(x = list(map = "a"), y = list(map = "b")))),
+                  prep_hid)
+act_hid <- ggspec_resolve_data(sp_hid, STATE)
+ok("隐藏锚列：引擎表达式看不到 .gg_rid 且逐步骤列数正确",
+   isTRUE(all(act_hid$k == 2)) && isTRUE(all(act_hid$ln == 3)) &&
+     all(act_hid$nm == "a|b|k|ln") && all(isTRUE(act_hid$no_rid) | act_hid$no_rid))
+act_hid_vis <- act_hid[, setdiff(names(act_hid), ".gg_rid"), drop = FALSE]
+gen_hid <- spec_to_code(sp_hid, META, STATE)
+ev_hid <- eval_code_df(gen_hid$code)
+ok("隐藏锚列：内联生成代码与引擎一致（无编辑）",
+   is.null(ev_hid$error) && length(gen_hid$prepErrors) == 0L && same_df(act_hid_vis, ev_hid$df))
+hid_bdir <- file.path(tmp, "hid-bundle")
+dir.create(hid_bdir, showWarnings = FALSE, recursive = TRUE)
+saveRDS(d_hid, file.path(hid_bdir, "data.rds"))
+old_hid <- getwd()
+setwd(hid_bdir)
+hid_lines <- .data_lines(sp_hid, STATE, df_name = "df", data_file = "data.rds")
+ev_hid_b <- eval_code_df(paste(hid_lines, collapse = "\n"))
+setwd(old_hid)
+ok("隐藏锚列：bundle RDS 生成代码与引擎一致",
+   is.null(ev_hid_b$error) && length(attr(hid_lines, "prepErrors") %||% character(0)) == 0L &&
+     same_df(act_hid_vis, ev_hid_b$df))
+# 带手工编辑时生成代码 prep 前有 .gg_rid 锚列，表达式也必须只看用户列
+id_hid_ed <- DataStore$add(ggspec_with_rid(d_hid), "隐藏锚列+编辑")
+key_hid <- paste0("user:", id_hid_ed)
+EditStore$clear(key_hid)
+EditStore$add(key_hid, list(kind = "cell", rid = 1, col = "a", value = 10))
+sp_hid_ed <- spec_of(list(type = "user", id = id_hid_ed),
+                     list(layer(aes = list(x = list(map = "a"), y = list(map = "b")))),
+                     prep_hid)
+act_he <- ggspec_resolve_data(sp_hid_ed, STATE)
+gen_he <- spec_to_code(sp_hid_ed, META, STATE)
+ev_he <- eval_code_df(gen_he$code)
+ok("隐藏锚列：带编辑锚列时内联表达式仍只看到用户列且编辑生效",
+   is.null(ev_he$error) && same_df(act_he, ev_he$df) &&
+     all(ev_he$df$k == 2) && all(ev_he$df$ln == 3) && ev_he$df$a[1] == 10)
+
+# bundle 侧（内联路径同样带编辑锚列 + 表达式只看用户列）
+saveRDS(d_hid, file.path(hid_bdir, "data_ed.rds"))
+old_hid <- getwd()
+setwd(hid_bdir)
+hid_lines_ed <- .data_lines(sp_hid_ed, STATE, df_name = "df", data_file = "data_ed.rds")
+ev_hid_be <- eval_code_df(paste(hid_lines_ed, collapse = "\n"))
+setwd(old_hid)
+ok("隐藏锚列：bundle 带编辑时表达式与引擎一致",
+   is.null(ev_hid_be$error) && same_df(act_he, ev_hid_be$df) &&
+     all(ev_hid_be$df$k == 2) && all(ev_hid_be$df$ln == 3))
+EditStore$clear(key_hid)
+
+cat("\n--- 2026-12-21：零行 POSIXct tzone 内联保留 ---\n")
+d_etz <- ggspec_with_rid(data.frame(
+  ts = as.POSIXct(character(0), tz = "America/New_York"),
+  stringsAsFactors = FALSE))
+id_etz <- DataStore$add(d_etz, "零行时区")
+sp_etz <- spec_of(list(type = "user", id = id_etz),
+                  list(layer(aes = list(x = list(map = "ts"), y = list(map = "ts")))))
+gen_etz <- spec_to_code(sp_etz, META, STATE)
+ev_etz <- eval_code_df(gen_etz$code)
+ok("零行 POSIXct 内联保留 tzone",
+   is.null(ev_etz$error) && nrow(ev_etz$df) == 0L &&
+     inherits(ev_etz$df$ts, "POSIXct") &&
+     identical(attr(ev_etz$df$ts, "tzone"), "America/New_York") &&
+     grepl('as.POSIXct(character(0), tz = "America/New_York")', gen_etz$code, fixed = TRUE))
+
+cat("\n--- 2026-12-21：零用户列（只有 .gg_rid）但有行数 ---\n")
+d_onlyrid <- ggspec_with_rid(data.frame(row.names = seq_len(3)))
+id_onlyrid <- DataStore$add(d_onlyrid, "只有锚列")
+key_or <- paste0("user:", id_onlyrid)
+EditStore$clear(key_or)
+EditStore$add(key_or, list(kind = "rowIns", values = list()))
+sp_or <- list(data = list(source = list(type = "user", id = id_onlyrid),
+                          mutate = list(list(name = "n", expr = "nrow(df)")),
+                          filter = "nrow(df) >= 2"),
+              layers = list(layer(aes = list(x = list(expr = "1"), y = list(expr = "1")))))
+act_or <- tryCatch(ggspec_resolve_data(sp_or, STATE), error = function(e) e)
+gen_or <- tryCatch(spec_to_code(sp_or, META, STATE), error = function(e) e)
+ok("只有 .gg_rid：引擎保留行数/prep/rowIns 成功",
+   !inherits(act_or, "error") && nrow(act_or) == 4L &&
+     identical(as.integer(act_or$.gg_rid), 1:4) &&
+     identical(as.numeric(act_or$n), c(3, 3, 3, NA_real_)))
+if (!inherits(gen_or, "error")) {
+  ev_or <- eval_code_df(gen_or$code)
+  ok("只有 .gg_rid：内联代码保留行数/rid 且与引擎一致",
+     is.null(ev_or$error) && same_df(act_or, ev_or$df) &&
+       nrow(ev_or$df) == 4L && identical(as.integer(ev_or$df$.gg_rid), 1:4) &&
+       grepl('names = ".gg_rid"', gen_or$code, fixed = TRUE))
+} else {
+  ok("只有 .gg_rid：内联代码保留行数/rid 且与引擎一致", FALSE)
+}
+EditStore$clear(key_or)
+
+cat("\n--- 2026-12-21：parse_json_body 顶层数组标记 ---\n")
+req_body <- function(txt) list(postBody = txt, .bodyData = NULL, rook.input = NULL)
+b_empty <- parse_json_body(req_body(""))
+b_blank <- parse_json_body(req_body(" \n\t "))
+b_obj_empty <- parse_json_body(req_body("{}"))
+b_obj <- parse_json_body(req_body('{"a": 1}'))
+b_arr_empty <- parse_json_body(req_body("[]"))
+b_arr_one <- parse_json_body(req_body("[1]"))
+b_arr_obj <- parse_json_body(req_body(' [{"a": 1}] '))
+ok("parse_json_body：空 body/空白/{} 返回普通 list 无属性",
+   identical(b_empty, list()) && identical(b_blank, list()) &&
+     is.list(b_obj_empty) && length(b_obj_empty) == 0L && is.null(attr(b_obj_empty, "json_array")) &&
+     identical(b_obj$a, 1L) && is.null(attr(b_obj, "json_array")))
+ok("parse_json_body：顶层数组 [] / [1] / [{...}] 标记 json_array=TRUE",
+   is.list(b_arr_empty) && length(b_arr_empty) == 0L &&
+     isTRUE(attr(b_arr_empty, "json_array")) &&
+     identical(b_arr_one[[1]], 1L) && isTRUE(attr(b_arr_one, "json_array")) &&
+     identical(b_arr_obj[[1]]$a, 1L) && isTRUE(attr(b_arr_obj, "json_array")))
 
 cat(sprintf("\n===== 复审数据层回归: %d 通过 / %d 失败 =====\n", pass, fail))
 unlink(tmp, recursive = TRUE)

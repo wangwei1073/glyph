@@ -23,6 +23,16 @@ jobs:
         with:
           r-version: 'release'
 
+      # run_tests.R 也会运行 tests/test_*.mjs；这些测试从 frontend 依赖解析模块，
+      # 因此 r-tests 两个 OS 都必须先装 Node 与前端依赖（与 js-tests 一致）。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install frontend dependencies (for Node tests)
+        working-directory: frontend
+        run: npm ci
+
       # 与 plugin/README.md 的包清单保持一致，并装齐测试实际用到的可选包：
       # 缺包时测试会打印 [SKIP] 并跳过（CI 用 GLYPH_TESTS_FAIL_ON_SKIP 把跳过判失败）
       - uses: r-lib/actions/setup-r-dependencies@v2
@@ -60,6 +70,7 @@ jobs:
             any::writexl
             any::flextable
             any::officer
+            any::gtsummary
             any::zip
             any::stringi
             any::ggsignif
@@ -89,5 +100,14 @@ jobs:
 
       - name: Run frontend unit tests
         run: |
-          node tests/test_chart_suggest.mjs
-          node tests/test_theme_default.mjs
+          set -e
+          shopt -s nullglob
+          files=(tests/test_*.mjs)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "未找到 tests/test_*.mjs" >&2
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            echo "───── $f"
+            node "$f"
+          done

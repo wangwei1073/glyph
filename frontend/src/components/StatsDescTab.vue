@@ -1,10 +1,11 @@
 <script setup>
 // L1 描述统计页签（轻拆：模板与私有逻辑在此；输入变量/结果经 defineModel 与壳共享，
 // 壳的 refreshColumns 也读写这两个 model）
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { statsSummary, downloadBlob } from '../api'
 import { copyText, num } from '../statsShared'
+import { createRequestGate } from '../statsRequest'
 
 const props = defineProps({
   numericCols: { type: Array, default: () => [] },
@@ -27,17 +28,36 @@ const descRunning = ref(false)
 const showCode = ref(false)
 const canRunDesc = computed(() => props.hasSource && props.numericCols.length > 0)
 
+// 实际计算请求的门卫（序号 + 输入指纹）：source/prep/变量/分组任一变化都使在飞响应过期
+const descRunKey = computed(() => JSON.stringify([
+  props.source, props.prep, vars.value, groupBy.value
+]))
+const descGate = createRequestGate(() => descRunKey.value)
+watch(descRunKey, () => {
+  descGate.cancel()
+  descRunning.value = false
+  result.value = null
+  tabError.value = ''
+})
+
 async function runDesc() {
   if (!canRunDesc.value) { ElMessage.warning('先选择数据与至少一个数值列'); return }
+  const ticket = descGate.begin()
+  const selVars = vars.value.slice()
+  const selGroup = groupBy.value.slice()
   descRunning.value = true
   tabError.value = ''
   try {
-    result.value = await statsSummary(props.source, props.prep, vars.value, groupBy.value)
+    const res = await statsSummary(props.source, props.prep, selVars, selGroup)
+    // 过期响应：绝不写 result / tabError，也不动 loading
+    if (!descGate.isCurrent(ticket)) return
+    result.value = res
   } catch (e) {
+    if (!descGate.isCurrent(ticket)) return
     tabError.value = e.message
     result.value = null
   } finally {
-    descRunning.value = false
+    if (descGate.isLatest(ticket)) descRunning.value = false
   }
 }
 </script>

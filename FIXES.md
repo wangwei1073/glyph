@@ -346,3 +346,122 @@ Rscript tests/review_findings.R     # 走查证据脚本，逐条对照修复状
 | `node positron-ext/verify-core.js` | PASS；失败路径 exit 1 |
 | 无头 Edge 冒烟（1600×1000） | 页面加载、加载 mpg→加 point 层渲染成功、改参后 undo 保留图层且参数回退、`loadCodePin` 后 `reset()` 回到 spec 模式；console 0 error |
 | 元数据自省是否再生 `Rplots.pdf` | 修复后 false |
+
+---
+
+## 批次 29 — 按 2026-12-20 复审逐项修复（2026-12-20）
+
+对象：`95f9a8f`（相对 `d858eee`）。本批修复上一批引入的问题，也补上了复审指出的“声称已修但只覆盖一半”和若干既有缺陷；新增回归主要在 `tests/test_store_review_fixes.mjs`、`tests/test_review_api.R`、`tests/test_review_data.R`、`tests/test_review_stats.R`、`tests/test_bundle.R`、`tests/test_contract.R`、`tests/test_db_p1.R`。
+
+### P1
+
+| 编号 | 修复 |
+|---|---|
+| 复审 P1-1 渲染意图卡死 | `stores/spec.js` 新增已提交意图 `_committedMode/_committedCodeSource/_committedCodePinId`，与 `runCode` 的临时尝试分离：仅最新 token 且成功才写 `last` 并提交意图，失败/过期/被 undo 打断恢复最后被接受状态（原 spec，或打开的原代码图 pin 及其 pinId）；`invalidateRender` 同步回滚未提交尝试。`Canvas.vue`、`EditorTabs.vue` 的代码图标题/返回入口/锁定与 `App.vue` 自动渲染守卫统一读 `spec.codeMode`，不再依赖 `last.renderedFromCode`。连续/重叠坏代码、坏代码+并发 `renderNow`、undo 打断、pin 内编辑失败均由 `tests/test_store_review_fixes.mjs` 覆盖 |
+| 复审 P1-2 分面非语法列名 | `R/spec_to_code.R` `.facet_call()` 的 `vars_of` 对普通字符串列名与 `{map}` 输出 ``r_backtick()``，`{expr}`/`{value}`/`.`/公式保持原样；`facet_wrap`/`facet_grid` 含空格表头真实渲染通过 |
+| 复审 P1-3 collect/严格求值环境不一致 | `R/dataio.R` `.prep_run()` 自建受控求值环境，每个 mutate/filter 步骤把当前步骤 `df` 绑定进 enclos，不再用 `parent.frame()`；严格渲染、摘要、`.data_lines()` 对 `df$x`、类型转换后的 `df$x`、删行后的 `nrow(df)` 结果一致，生成代码可复跑（`R/dataio.R` 的 `.prep_run` 段） |
+| 复审 P1-4 代码图快照只接入 rawrender | `R/api.R` 新增 `.norm_pin_id()`/`.scene_data()`：`/api/export/check`、`/api/export`、`/api/bundle` 接受可选 `pinId`，与 `rawrender` 共用同一快照解析，非法 id 400；`R/render.R` `ggspec_export_code`/`ggspec_export_check` 支持显式 `data_df`；`R/bundle.R` 支持 `snapshot_df`，代码图包直接以类型化 `data.rds` 保存快照并让 `figure.R` 读取、图导出用同一快照。前端 `api.js` 的 `exportPlot/checkExport/bundlePlot` 与 `Canvas.vue` 三处导出入口只在代码图结果时带 `pinId`；`App.vue` 项目保存 `codePinId`、载入代码项目 `runCode(code,{pinId})` 恢复作用域。`/api/pins/save-code` 懒生成缩略图时显式传刚校验的 `pv$d`，不再依赖已不再写入的共享 `state$raw_data` |
+| 复审 P1-5 可复现包 CSV 丢类型/NA/精度 | `R/bundle.R` 对用户数据同时写 `data.csv`（查看）与类型化 `data.rds`（权威），`figure.R` 改 `readRDS("data.rds")`，Date/POSIXct 时区/因子水平/NA/高精度/新类型化 fillna/rowIns 解压执行后与画布 `same_df`；`ggspec_full_script` 同口径并在 prep 出错时明确 stop（大于内联阈值仍按原设计输出占位 TODO） |
+| 复审 P1-6 只读 SQL 守卫绕过 | `R/db.R`：PG 块注释按嵌套深度解析（未知方言遇嵌套保守拒绝）；`$tag$` 紧邻标识符延续字符时不再误开 dollar-quote；引号函数名与 `(` 间用 `skip_trivia()` 跳过空白/行注释/块注释；连接后加固会话转义语义（PG `standard_conforming_strings=on`，MySQL/MariaDB 过滤风险 `sql_mode` 并回读校验，无法确认则拒绝自定义 SQL），ODBC 先按 dbms/driver 识别真实方言；大幅补全副作用函数黑名单（PG `lo_*` 写族、`dblink*`、`pg_ls_*`、咨询锁/睡眠、WAL/备份/复制/日志/统计重置/文件函数，MySQL `sleep/benchmark/get_lock`/UDF，SQLite/SQL Server 函数）。`tests/test_db_p1.R` 扩到 103 条 |
+
+### P2
+
+| 编号 | 修复 |
+|---|---|
+| 内联/`rowIns` 与 `data.frame` 形参重名 | `R/spec_to_code.R` 不再生成带用户列名的 `data.frame(...)` 命名参数：内联改 `structure(list(...), names=..., class="data.frame", row.names=...)`；`rowIns` 生成同样安全结构的 1 行对象再 `rbind`。`row.names/check.names/stringsAsFactors/check.rows/fix.empty.names` 等列名不再被吞或报重复形参 |
+| `rowIns` JSON null/缺失列语义 | `R/spec_to_code.R` `lit_typed(row_ins=TRUE)` 对字符列 NULL/缺失输出 `""`（显式 `""` 保持引擎现有语义），其他类型输出类型化 NA；遍历原型全部用户列（含 values 未提供的列），与引擎 `same_df` |
+| 文本拆分覆盖源列 | `R/dataio.R` 拆分生成代码先 `.gg_split_src <- as.character(df[[源列]])`，两个目的列都读快照，不再二次拆分 |
+| collect 出错步骤被展示/导出代码静默吞掉 | `R/dataio.R` `.prep_run(collect=TRUE)`/`data_prep_summary()` 新增 `prepErrors`，删除出错后孤立 `set.seed`；`spec_to_code()` 返回 `prepErrors` 并并入 `warnings`，`.data_lines()` 带同名 attr；`/api/code` 有 `prepErrors` 时 400；bundle/full_script 遇准备错误直接拒绝产出 |
+| 统计生成代码非语法列名 | `R/stats_test.R` 新增 `.stats_df_col/.stats_formula_term/.stats_is_syntactic_name`，相关/配对 t/独立 t/Wilcoxon/ANOVA/Kruskal/卡方/Fisher/Monte Carlo 生成代码安全引用 `df[["col name"]]` 或反引号公式；`R/regression.R` 拟合/VIF 公式与生成代码因子赋值、逻辑回归 levels 同等转义，含空格列名的 lm/glm 拟合及生成代码系数一致 |
+| 小期望 r×c Monte Carlo `df=NA` | `R/stats_test.R` `.stats_sim_chisq()` 用 `correct=FALSE` 并以 `(r-1)(c-1)` 返回 Pearson χ² 自由度；生成代码显式恢复 `ct$parameter` 后返回对象 |
+| 配对 t 的 `d_z` 与 t 反向 | `R/stats_test.R` 改 `t.test(ps$b, ps$a, paired=TRUE)` 与 `d_z=mean(b-a)/sd(b-a)` 同向，生成代码 `t.test(pair2[ok], pair1[ok], paired=TRUE)`；相关测试断言更新为后−前并验证 `|t|=|d_z|*sqrt(k)` |
+| 删除标注后重新添加 y 重叠 | `R/sig.R` `.ggspec_sig_mark_ys()` 按原序维护占用位置，显式 yPos 重复或与自动位置碰撞时稳定沿 `+step` 避让到未用槽；y 轴上限与 bracket/text 图层共用统一向量。前端新增 `sigLayout.js`，`StatsMarkTab.resetY()` 先整体计算新位置，无变化时不开历史组不重渲染 |
+| Stats 过期在飞响应写回 | 新增 `frontend/src/statsRequest.js` `createRequestGate(getKey)`；`StatsDescTab/StatsTestTab/StatsRegTab/StatsTable1Tab` 的指纹包含 source/prep 及各自计算选项，实际计算 `begin()` 取票，成功/异常/`finally` 仅在 `isCurrent`/`isLatest` 时写结果、错误与 loading，输入或 source/prep 变化即 cancel；shell 原有清理保留 |
+| 契约路由静默强转错误类型 / 非对象 JSON 500 | `R/api.R` `/api/contract` 逐字段类型守卫：title/code/snap 仅字符串或 null，files/geoms/notes 仅字符串或字符串数组，spec 仅对象或 JSON 对象字符串；非法类型 400，不再 `unlist/as.character` 强转。统一 JSON 分发层要求顶层为对象，`"hello"`、数字、数组等返回 400 而非 500 |
+| 契约校验器具名 list 当数组 | `R/contract.R` `.gg_is_array/.gg_string_array` 仅无名 list 算数组，tables/groups/rows/columns/行对象/extras 键名与 NA names 全部检查；新增 12 组反例，`tests/test_contract.R` 80/80 |
+| 契约真实拼图提取为空 | `R/contract.R` `gg_contract_result(..., pin_store=, state=)` 与公开 `gg_contract_spec_table()`：真实 `{pin,op}` 槽位经 pin_store 解析 specJson，递归汇总全部可见层 geoms/X/Y/分组/数据集，隐藏层排除；code pin 标“代码图槽位”，缺失/坏规格标“未知槽位”，无显式 geoms 时自动补 method/notes/extras.geoms；`/api/contract` 已传 `state$pin_store` |
+| fail-on-skip 漏无声跳过 / CI 缺 gtsummary | `.github/workflows/tests.yml` 包清单增 `any::gtsummary`，js-tests 自动遍历 `tests/test_*.mjs`；`run_tests.R` 区分带标记/未标记跳过文案，fail-on-skip 两者均判失败；统计/数据/prism 可选分支未安装时均打印 `[SKIP]` 标记。出口：`Canvas.vue` 导出下拉新增「导出结果契约 JSON」（`api.js exportContract` → `/api/contract`，下载 `result`）。`plugin/lib/index.js` 补 `child.on('error')` 与 waitReady 中止，spawn 异步错误不再成未捕获异常 |
+| 测试污染真实 `~/.dsh` | `tools/test_host.mjs` 正向用临时 HOME 隔离子进程、父进程快照并恢复真实 `client.js`/`glyph-workspace.txt`/`glyph-plugin.json`，信号/看门狗/finally 路径均恢复；`plugin/README.md` 同步 |
+| Windows 发布 zip 条目名 | `tools/make_release.mjs` Windows 分支改 .NET `ZipArchive` 逐文件建包、相对路径统一 `/`；临时 clone 实测 639 条目、`backslash_entries=0`、无 token/用户数据 |
+| Table1 日期/双引擎 p 值（既有） | `R/table1.R` 主入口/两引擎先校验并明确拒绝 Date/POSIXt（指出列名，提示取消选择或先转 factor/数值），不再静默当分类或崩在内部错误；新增 `.ggspec_table1_ptests()` 统一逐变量检验（两组连续 Welch t、多组连续 Welch `oneway.test`、分类期望足够卡方否则 Fisher），gtsummary `add_p` 显式传 `test` 与共用 `pvalue_fmt`，base/生成代码同口径；结果新增 `pValues` |
+
+### P3
+
+- `import_cancel()` 已接线路由 `POST /api/import/cancel` 与前端 `api.js cancelImport`；`ImportDialog.vue` 关闭/取消/换文件/改文本/卸载时尽力释放旧 file/sqlite/clip 会话，并加迟到上传/预览丢弃守卫。
+- `R/stats_test.R`：显式 Fisher 区分无单一估计与无限 OR，2×2 零格保留 `estimate=Inf`、`extra$infiniteOddsRatio=TRUE` 并说明含义，r×c 仍 NA；`.stats_result()` 统一顶层 `pMethod`/`warnings`。
+- 历史快照：`spec.js` 的 `setCombineField/setScaleParam/setGuideParam/setAnnotationParam/setLayerPositionParam` 先只读比较并记录历史，再按需创建容器；空/缺失早退不产生 `{}` 污染。
+- 草稿：`specHasContent`/`dirty`/`saveDraft` 将非空拼图 slots 视为内容（不再要求 active），`composeActive` 渲染语义不变。
+- `plugin/lib/index.js`：`child.on('error')` + `waitReady` 检测子进程已替换/退出，启动失败不被“超时”覆盖真实原因且迅速返回。
+
+### 验证（本批）
+
+| 检查 | 结果 |
+|---|---|
+| `GLYPH_TESTS_FAIL_ON_SKIP=1 Rscript run_tests.R` | 32 个测试文件（29 R + 3 mjs）全部 PASS、0 失败；退出码 1 仅因本机缺可选包 `hrbrthemes`：`test_ext_batch3.R` 打出 `[SKIP]` 触发门禁（非断言失败） |
+| 新增/扩充的 R 回归 | `test_review_api.R` 72/0（含 `/api/code` 遇 prepErrors 返回 400、正常 spec 仍 200）；`test_review_data.R` 191/0；`test_review_stats.R` 144/0；`test_db_p1.R` 103/0；`test_contract.R` 80/0；`test_bundle.R` 40/0；其余 `test_codegen_exec/test_edits/test_import/test_export_check/test_project_data/test_stats_l1/l2/test_reg_l4/test_sig_l3/test_table1_l5/test_specs/test_patchwork` 等全绿 |
+| `node tests/test_store_review_fixes.mjs` | 20 passed / 0 failed（渲染意图并发、setter undo、仅拼图草稿、gate/位置纯函数、API 接线；未起真实浏览器） |
+| `node tests/test_theme_default.mjs` / `test_chart_suggest.mjs` | 22/0、51/0 |
+| `cd frontend && npm run build` | 通过（vite build，1711 modules，仅既有 data.js 动静混合导入提示） |
+| `node tools/test_host.mjs` / `--negative` | 临时 HOME 隔离下正向与负向均 PASS；真实 `~/.dsh` 文件不产生不修改；无头浏览器 E2E 本批未跑 |
+| `tools/make_release.mjs --skip-build --allow-dirty`（临时 clone） | zip 条目 639、反斜杠条目 0、无 `client.js`/token/用户数据残留 |
+| `git diff --check` | 无空白错误；新增 3 个源/测试文件（`frontend/src/statsRequest.js`、`frontend/src/sigLayout.js`、`tests/test_store_review_fixes.mjs`） |
+
+**本批仍明确的限制**：数据库会话加固与 ODBC 方言识别未连接真实 PG/MySQL/ODBC 服务器做实机验证，只做了纯函数/伪造连接上下文测试；仅识别为 PG/MySQL 时方言词法生效，未知 ODBC 后端仍走保守双规则；会话建立后由外部手工改回不安全 SQL mode 不在守卫感知范围。Table1 对日期时间列选择显式拒绝而不提供日期汇总。`tools/test_host.mjs` 的 SIGTERM/watchdog 恢复路径未实际注入信号验证。前端本批未做真实浏览器点击 E2E，行为由真实 store/依赖模块的 Node 探针、源码接线断言与生产构建验证。
+
+---
+
+## 批次 30 — 按 2026-12-21 复审逐项修复（2026-12-21）
+
+对象：上一批工作区改动（相对 `95f9a8f`）。本批修复复审发现的回归与新边界，并补真实 SFC 运行时测试、独立 `Rscript --vanilla` 测试。
+
+### P1
+
+| 编号 | 修复 |
+|---|---|
+| 统计页签 ReferenceError（本批回归） | `StatsRegTab.vue` 列加载改用独立 `regColsGate`，`StatsTable1Tab.vue` 改用独立 `t1ColsGate`，不再引用已删除的 `regSeq/t1Seq`；`tests/test_store_review_fixes.mjs` 新增真实 `@vue/compiler-sfc` 编译 + Vue 内存渲染挂载底座，运行时挂载 Reg/Table1/Test/Desc 四页签并验证真实请求、列填充、默认变量、运行与过期响应丢弃（并因此捕获 Table1 默认变量导入名错误）。`frontend/package.json` 与 lock 显式声明 `@vue/compiler-sfc` devDependency |
+| CI `r-tests` 缺前端依赖 | `.github/workflows/tests.yml` 的 `r-tests` 在两 OS 安装 Node 20，并在 `frontend` 执行 `npm ci` 后再 `Rscript run_tests.R`；`js-tests` 自动遍历全部 `tests/test_*.mjs` |
+| PG `U&"..."` Unicode 标识符绕过 | `R/db.R` 新增 `.db_pg_unicode_escape_decode`（`\XXXX`、`\+XXXXXX`、重复转义、代理对、默认/显式 `UESCAPE`），双引号分支识别 `U&"..."` 并仅在解码后是函数调用时暴露给副作用黑名单；非法转义保守报错。拒绝默认/显式 UESCAPE/注释/六位/大小写变体的 `pg_read_file`、`dblink_connect`，普通 U& 列名/非黑名单函数/字符串不误伤 |
+| 可复现包独立运行失败 | `R/bundle.R`、`R/spec_to_code.R`：`.package_lines()` 与拼图顶层恒输出 `library(ggplot2)`；bundle（spec/普通代码图/快照代码图）与 full_script 首行均 `library(ggplot2)`，并写非交互设备引导（ragg png / cairo_pdf / windows png 回退）解决 `--vanilla` 默认 pdf 设备无法解析中文字体族。测试用真正独立 `Rscript --vanilla figure.R` 覆盖 spec/类型化/数据集/普通代码图/快照代码图/完整脚本 |
+| `/api/script/export` 忽略快照 | `R/api.R` 完整脚本路由接入 `pinId` 校验与 `.scene_data()`；`ggspec_full_script(spec, meta, state, code, snapshot_df)` 对 `is_code && snapshot_df` 只内联类型化快照（Date/POSIXct 时区/factor/ordered/数值/整数/逻辑/字符/NA/精度/`.gg_rid`，≤5000 行且 ≤100 列；过大或不支持列类型明确报错），不读当前 spec/prep。前端 `api.js exportFullScript(..., pinId)` 与 `AdvancedPanel.downloadScript()` 通过 `pinScope.js` 仅在最后结果是代码图、存在 pinId 且编辑器文本仍等于已渲染代码时绑定 |
+
+### P2
+
+| 编号 | 修复 |
+|---|---|
+| `df` 隐藏 `.gg_rid` 语义不一致 | `R/dataio.R` `.prep_run` 表达式求值视图剔除 `.gg_rid`；生成 mutate/filter 代码改为 `local({ .gg_expr_df <- df[, setdiff(names(df), paste0(".gg","_rid")), drop=FALSE]; ... with(df, expr) })`，filter 用逻辑向量取行，不再生成 `subset(`。引擎/inline/bundle RDS/带编辑锚列/full_script 下 `ncol(df)/length/names/df$.gg_rid` 与后续 prep 完全一致 |
+| SQL 函数黑名单误杀列名 | `R/db.R` 把语句级关键字与副作用函数分开：函数/函数族要求解析后的名字后接 `(`（跳过注释/空白/MySQL 可执行注释边界），普通列名 `sleep/readfile/benchmark/dblink_id/pg_ls_count/release_lock/...` 放行，同名函数调用仍拒 |
+| MariaDB `sql_mode` 复合别名 / 状态透出 | `.db_mysql_risky_modes` 增加 `ORACLE/MSSQL/DB2/MAXDB/POSTGRESQL`，过滤时一并剥离防服务器重新展开 `ANSI_QUOTES`；`db_test_connection/db_connect/db_connections` 透出 `sqlDialect/sqlEscapesSafe/sqlEscapeDetail`，不安全时 warning 说明自定义 SQL 将被保守拒绝 |
+| SQL 遗漏副作用函数 | 增补 `pg_stat*reset*`、`pg_stat_force_next_flush`、`postgres_fdw_disconnect*`、`MASTER/SOURCE_GTID_WAIT`、`sys_bineval/sys_set/sys_get`、SQLite `eval/zipfile*` 等（按函数调用匹配） |
+| Fisher 无限 OR JSON/显示 | `R/stats_test.R` 所有结果新增顶层标量 `estimateText`（`Inf/-Inf/空/最多 4 位小数有限文本`），R 对象保持 `estimate=Inf` 与 `extra$infiniteOddsRatio`；`json_response` 下明确得到 `estimate:null, estimateText:"Inf"`。前端 `statsShared.js num/formatEstimate` 与 `StatsTestTab.vue` 显示 `Inf/∞`；运行时挂载测试验证有限/无限/仅 flag 三路径 |
+| R 公式特殊列名 `.`/`...`/`..1` | `R/stats_test.R`、`R/regression.R` 对仅点/`..数字` 名字不拼公式裸项或反引号，改用 `df[["."]]` 等安全项；回归拟合与辅助诊断在公式环境绑定 `df <- d2`，App 选 `.` 不再展开为全部列。覆盖 ANOVA/Kruskal/t/cor/lm/logistic/VIF 的 App 与生成代码一致 |
+| Table1 退化变量双引擎不一致 | `R/table1.R` 新增共用退化判定（分组<2 水平、变量<2 水平、连续变量某组<2 观测或组内无方差、分类变量某组无观测）：两引擎均 `p=NA/—`，`pValues` 保留所有变量键（退化值为 NA），原因进 notes/warnings；gtsummary `add_p` 的 warning/message 用 `withCallingHandlers` 捕获，全退化仍输出 p 列，生成代码可执行 |
+| 嵌套拼图契约丢标记 / `none` | `R/contract.R` 重构为结构化 `.gg_spec_info`，递归向上合并 `geoms/xs/ys/groups/datasets/code/missing`；深层代码图槽位、缺失/坏规格、自循环/互循环、嵌套过深均冒泡到根表/notes/extras.geoms；`none` 占位不再成为数据集（顶层或子图均从结构化数据源过滤），兼容旧无 `pin_store`/内联槽位 |
+| 插件心跳泄漏 / 重启丢失 | `plugin/lib/index.js` 引入启动 epoch 与 `startPromise` 队列：`waitReady` 在 `await fetch` 成功/失败后都复查 `shouldAbort`；仅仍在当前 child/port/epoch 时 `startHeartbeat`；stop 后立即 start 会等旧尝试收尾并以新 epoch 真正启动新子进程。隔离探针覆盖 stop/exit-during-meta、并发去重、restart-after-stop 与心跳清理 |
+| make_release 半成品 zip / 清理掩盖错误 | `tools/make_release.mjs` Windows zip 先写同目录 `.partial`，成功后重试 rename 到最终路径；失败删除临时 zip 并保留原始异常；staging 清理 try/catch 仅告警。Node 24 在 Unicode/空格/撇号源路径 `cpSync` 崩溃改为递归 `copyTree`；锁文件失败探针确认最终 out 不存在、exit 1、原错误可见；正向含 Unicode/空格/撇号路径 639 条目、`/` 规范、覆盖已有 zip 成功 |
+| 契约 JSON 出口元数据/附图不一致 | 新增 `frontend/src/contractExport.js`：先取当前渲染 PNG blob（`last.pngUrl` 或 base64 回退），失败不生成 JSON；统一 basename `glyph-result-<ts>` 的 `.png/.json` 成对下载，`files` 填实际交付 PNG 名；代码图模式不发送无关 `spec.spec`，在 notes 明示代码图，spec 模式发送真实规格。Canvas 使用 `deliverContract`；运行时测试覆盖成对下载、代码图无 spec、取图/契约失败零下载 |
+
+### P3
+
+- `spec.js runCode` 返回 `accepted/superseded` 状态：过期成功/失败或迟到网络异常不改状态，也不向调用方暴露成普通成功/失败；AdvancedPanel 对 superseded 静默，App 代码项目加载以最终 `last.renderedFromCode` 收尾（A10–A12 覆盖乱序）。
+- `spec.js` 新增 `committedCodeState` getter（已提交 mode/codeSource/codePinId/renderOpts 副本）；`App.saveProject()` 仅按它写项目，慢 runCode 在飞/随后失败不再把临时坏代码保存进项目（A13）。
+- 草稿语义拆分：`specHasDraftContent/hasDraftContent`（layers 或 slots 非空）供 dirty/saveDraft/draftValid；`hasContent` 恢复为可渲染（layers 或 `composeActive`），Canvas 空画布/返回逻辑不再把关闭 active 的纯槽位草稿当可绘制内容（E1）。
+- `ImportDialog.vue`：`await toBase64` 后、发 upload 前再检 seq；关闭/切换后不再启动上传；`suppressFileDebounce/clearFileDebounce` 防止 cleanup 清空选项又挂起新 timer。运行时 F2/F3 覆盖关闭中断上传、换文件仅一次预览、关闭取消会话且无残留 debounce。
+- `spec_to_code.R`：零行 POSIXct 先保留 `tz` 输出 `as.POSIXct(character(0), tz=...)`；零用户列但仅 `.gg_rid` 有多行时输出保留行数的 `.gg_rid` 数据框而非 `data.frame()`；facet 纯字符串一律按列名 `r_backtick()`（含 `.`、`~grp`），公式仅 `{expr}`。
+- `R/api.R` 快照加载验证 `is.data.frame`；`.pin_snapshot_load` 对非数据框返回明确“快照格式无效”，`.scene_data` 独立保留 warning；`rawrender` 回退 spec 仍可出图但响应携带 `snapshotWarning` 与 warnings，export/check/bundle/script/export 遇损坏快照明确 400，不再静默换当前数据。空 JSON 数组与对象区分：`parse_json_body` 为顶层数组加 `json_array` 属性，API POST 守卫要求具名对象且非数组，`[]`、`spec:[]`、`spec:"[]"` 拒绝，`{}` 正常。
+- `R/sig.R` y 轴下限同时纳入 `min(ys)` 并按完整跨度 pad，支持低于数据范围的显式 yPos 与负 step 递减标注，渲染无 removed rows 裁剪；低位/负 step 生成与渲染回归加入 `test_sig_l3.R`。
+- Table1 前端默认选择新增 `table1Defaults.js`：自动全选时按 `data.columns` 类型排除 date/datetime/POSIXt 等时间列（仍可在下拉显式选择并由后端报错），props 缺省回退 store；StatsPanel 传 `:columns="data.columns"`；运行时 B3/B6 验证。
+- 契约校验 `.gg_is_array` 拒绝矩阵/带 dim 原子向量（避免内存通过但 JSON 往返变嵌套数组）；`run_tests.R` 收窄未标记跳过启发式（仅明显跳过报告行，排除 ✓/✔/通过/ok/PASS/FAIL 与代码/解释行；真实套件 `n_unmarked=0`）；`tools/test_host.mjs` 在 watchdog/信号退出时同步清理子进程 dataDir/负向目录并恢复 client，Unicode/空格/撇号路径删除改用 unlinkSync；`plugin/README.md` 同步 epoch/重启/隔离说明。
+
+### 验证（本批）
+
+| 检查 | 结果 |
+|---|---|
+| `GLYPH_TESTS_FAIL_ON_SKIP=1 Rscript run_tests.R` | 32 个测试文件（29 R + 3 mjs）全部 PASS、0 失败；退出码 1 仅因本机缺可选包 `hrbrthemes`，`test_ext_batch3.R` 打出 `[SKIP]` 触发门禁（非断言失败） |
+| 扩充的 R 回归 | `test_review_api.R` 86/0（含 script pinId、损坏/非数据框快照、空数组守卫）；`test_review_data.R` 202/0；`test_bundle.R` 60/0（含独立 `Rscript --vanilla` 子进程）；`test_review_stats.R` 164/0；`test_db_p1.R` 131/0；`test_contract.R` 89/0；`test_sig_l3.R` 53/0；`test_stats_l1/l2`、`test_reg_l4`、`test_table1_l5`、`test_specs`、`test_patchwork` 等全绿 |
+| `node tests/test_store_review_fixes.mjs` | **34 passed / 0 failed**（真实 SFC 编译挂载四统计页签与 ImportDialog、契约成对交付/失败安全、runCode 乱序与保存意图、草稿/渲染语义、pinId/API 接线；非完整浏览器 DOM/E2E） |
+| `node tests/test_theme_default.mjs` / `test_chart_suggest.mjs` | 22/0、51/0 |
+| `cd frontend && npm run build` | 通过（1714 modules，17.73s；仅既有 data.js 动静混合导入提示） |
+| 插件/工具探针 | 插件启动 epoch 9 项隔离探针 PASS；`test_host` 正向/负向与 timeout 无临时目录/进程残留且真实 HOME 不变；`make_release` Unicode+空格+撇号路径正向/覆盖/锁失败探针通过；PyYAML 校验 CI workflow，r-tests 两 OS 含 setup-node/npm ci |
+| `git diff --check` | 无空白错误；新增源/测试文件为 `frontend/src/contractExport.js`、`pinScope.js`、`table1Defaults.js`、`statsRequest.js`、`sigLayout.js`、`tests/test_store_review_fixes.mjs`；`frontend/package.json` 与 lock 显式加入 `@vue/compiler-sfc` devDependency |
+
+**本批仍明确的限制**：SQL 守卫仍是词法分析 + 关键字/函数黑名单纵深防御，未连接真实 PG/MySQL/MariaDB/ODBC 做握手测试；U& 解码按标准 PG 转义规则，未来产生新风险展开的 MariaDB 别名或第三方扩展危险函数需同步维护（只读会话仍是主防线）。完整脚本对快照内联上限为 5000 行/100 列，超限或不支持列类型明确报错；非快照大数据的完整脚本仍沿用 `your_data.csv` TODO 占位（可复现包走 RDS 不受此限）。契约成对交付在 Node 运行时测试中验证文件名/blob/下载调用顺序，真实浏览器多文件下载提示未做 E2E。Table1 日期列仍明确拒绝（前端默认不再自动选中，显式选择走错误提示）。POSIX 专有插件/发布路径无法在 Windows 本机实测；外部分析锁持有的 `.partial` 无法在被锁内删除，但工具保证最终 out 不生成、exit≠0 且原错误不被清理覆盖。

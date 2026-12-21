@@ -52,9 +52,10 @@ d_pair <- data.frame(y = c(pre, post), g = factor(rep(c("前", "后"), each = 6)
 
 # 无缺失：同一组样本的配对检验
 r0 <- .ggspec_stats_test(d_pair, y = "y", group = "g", method = "t.test.paired")
-ref0 <- stats::t.test(pre, post, paired = TRUE)
+ref0 <- stats::t.test(post, pre, paired = TRUE)
 chk("配对(无缺失)：p 与配对 t 一致", near(r0$p, ref0$p.value, 1e-8))
-chk("配对(无缺失)：t 与配对 t 一致", near(r0$statistic, as.numeric(ref0$statistic), 1e-6))
+chk("配对(无缺失)：t 与配对 t 一致（后-前）", near(r0$statistic, as.numeric(ref0$statistic), 1e-6) &&
+      r0$statistic > 0 && r0$estimate > 0)
 chk("配对(无缺失)：df = k-1", near(r0$df, 5, 1e-8))
 chk("配对(无缺失)：n = 2k", identical(r0$n, 12L))
 chk("配对(无缺失)：效应量为 d_z = mean(diff)/sd(diff)",
@@ -73,7 +74,7 @@ chk("配对(无缺失)：代码复现 p", !inherits(ev0, "error") && near(ev0$p.
 d_pair_na <- d_pair
 d_pair_na$y[6 + 3] <- NA_real_
 r <- .ggspec_stats_test(d_pair_na, y = "y", group = "g", method = "t.test.paired")
-ref <- stats::t.test(pre[-3], post[-3], paired = TRUE)
+ref <- stats::t.test(post[-3], pre[-3], paired = TRUE)
 diff_ok <- post[-3] - pre[-3]
 chk("配对(有 NA)：p 与完整对配对 t 一致", near(r$p, ref$p.value, 1e-8))
 chk("配对(有 NA)：p≈0.0003783", near(r$p, 0.0003783, 1e-5) || near(r$p, 0.0003783, 1e-6))
@@ -227,6 +228,8 @@ if (.ggspec_has_pkg("gtsummary")) {
     chk("Table1 评分：生成代码也按均值(SD)汇总",
         any(grepl("1\\.80 \\(0\\.76\\)", unlist(df_t))))
   }
+} else {
+  cat("[SKIP] Table1 gtsummary 回归：未安装 gtsummary\n")
 }
 # 强制 base 引擎路径也按连续变量汇总
 st_m <- .ggspec_t1_stat_by_id("mean_sd")
@@ -494,6 +497,8 @@ if (requireNamespace("jsonlite", quietly = TRUE)) {
   chk("JSON：Fisher r×c 无空数组字段",
       !grepl('"estimate":\\[\\]', js_f) && !grepl('"df":\\[\\]', js_f))
   chk("JSON：Spearman 无空 df 数组", !grepl('"df":\\[\\]', js_s))
+} else {
+  cat("[SKIP] JSON 标量字段回归：未安装 jsonlite\n")
 }
 
 d_sug <- data.frame(
@@ -526,6 +531,391 @@ e_corr_same <- tryCatch(.ggspec_stats_test(d_same, y = "score", x = "score"),
 chk("P2-17：相关分析 x 与 y 相同列明确报错",
     inherits(e_corr_same, "error") &&
       grepl("同一列|不能相同|不能是同一", conditionMessage(e_corr_same)))
+
+# ============================================================
+# 复审补充：Monte Carlo df、配对方向、非语法列名、Fisher 无限 OR、顶层字段
+# ============================================================
+cat("\n--- 复审补充回归 ---\n")
+
+# 配对 t：t 与 d_z 同向（第二水平 - 第一水平）
+chk("配对：t 与 d_z 同号且 |t| = d_z * sqrt(k)",
+    r0$statistic > 0 && r0$estimate > 0 &&
+      near(abs(r0$statistic), r0$estimate * sqrt(r0$extra$k), 1e-6))
+chk("配对：生成代码的 t 与 app 同号且一致",
+    !inherits(ev0, "error") && as.numeric(ev0$statistic) > 0 &&
+      near(as.numeric(ev0$statistic), r0$statistic, 1e-6))
+
+# r×c 小期望 Monte Carlo：df 应为 (r-1)(c-1)，app 与生成代码一致
+chk("MC 卡方：app df = (r-1)(c-1) = 2", length(rsim$df) == 1 && near(rsim$df, 2, 1e-12))
+if (!inherits(ev_sim, "error")) {
+  chk("MC 卡方：生成代码 parameter 显式恢复为 2",
+      near(as.numeric(ev_sim$parameter), 2, 1e-12) && near(ev_sim$p.value, rsim$p, 1e-12))
+} else {
+  chk("MC 卡方：生成代码可执行且 parameter 为 2", FALSE)
+}
+
+# 统计生成代码：非语法列名（空格等）仍可解析执行，且与 app 结果一致
+d_pair_ns <- data.frame(
+  check.names = FALSE,
+  "blood pressure" = c(1, 2, 3, 4, 5, 6, 2, 4, 6, 8, 11, 13),
+  "group arm" = factor(rep(c("pre", "post"), each = 6)))
+rp_ns <- .ggspec_stats_test(d_pair_ns, y = "blood pressure", group = "group arm",
+                            method = "t.test.paired")
+ev_pns <- run_env(rp_ns$code, d_pair_ns)
+chk("非语法列名：配对 t 生成代码可执行并复现 t/p",
+    is.null(ev_pns$error) && near(as.numeric(ev_pns$value$statistic), rp_ns$statistic, 1e-8) &&
+      near(ev_pns$value$p.value, rp_ns$p, 1e-12))
+rt_ns <- .ggspec_stats_test(d_pair_ns, y = "blood pressure", group = "group arm",
+                            method = "t.test")
+ev_tns <- run_env(rt_ns$code, d_pair_ns)
+chk("非语法列名：独立 t 生成代码可执行并复现 p",
+    is.null(ev_tns$error) && near(ev_tns$value$p.value, rt_ns$p, 1e-12))
+rw_ns <- .ggspec_stats_test(d_pair_ns, y = "blood pressure", group = "group arm",
+                            method = "wilcox.test")
+ev_wns <- run_env(rw_ns$code, d_pair_ns)
+chk("非语法列名：Wilcoxon 生成代码可执行并复现 p",
+    is.null(ev_wns$error) && near(ev_wns$value$p.value, rw_ns$p, 1e-12))
+
+d_ns3 <- data.frame(
+  check.names = FALSE,
+  "blood pressure" = c(1, 2, 3, 4, 5, 6, 2, 4, 6, 8, 11, 13, 3, 5, 7, 9, 12, 15),
+  "group arm" = factor(rep(c("pre", "post", "third"), each = 6)),
+  "out come" = c(0, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1),
+  "x value" = (1:18)^1.2)
+ra_ns <- .ggspec_stats_test(d_ns3, y = "blood pressure", group = "group arm", method = "aov")
+ev_ans <- run_env(ra_ns$code, d_ns3)
+chk("非语法列名：ANOVA 生成代码可执行并复现整体 p",
+    is.null(ev_ans$error) && near(summary(ev_ans$env$fit)[[1]][["Pr(>F)"]][1], ra_ns$p, 1e-12))
+rk_ns <- .ggspec_stats_test(d_ns3, y = "blood pressure", group = "group arm",
+                            method = "kruskal.test")
+ev_kns <- run_env(rk_ns$code, d_ns3)
+chk("非语法列名：Kruskal 生成代码可执行并复现 p",
+    is.null(ev_kns$error) && near(ev_kns$value$p.value, rk_ns$p, 1e-12))
+rc_ns <- .ggspec_stats_test(d_ns3, y = "blood pressure", x = "x value", method = "cor.test")
+ev_cns <- run_env(rc_ns$code, d_ns3)
+chk("非语法列名：相关分析生成代码可执行并复现 p",
+    is.null(ev_cns$error) && near(ev_cns$value$p.value, rc_ns$p, 1e-12))
+
+# 回归：非语法列名不再让公式解析失败/生成代码失效
+rlm_ns <- .ggspec_reg_fit(d_ns3, y = "blood pressure", xs = c("x value", "group arm"),
+                          method = "lm")
+ev_lmns <- run_env(rlm_ns$code, d_ns3)
+chk("非语法列名：lm 拟合成功且生成代码系数/CI 与 app 一致",
+    is.null(ev_lmns$error) &&
+      near(stats::coef(ev_lmns$env$fit), as.numeric(rlm_ns$coefs$estimate), 1e-4) &&
+      near(stats::confint(ev_lmns$env$fit),
+           as.matrix(rlm_ns$coefs[, c("ciLow", "ciHigh")]), 1e-4))
+rlg_ns <- .ggspec_reg_fit(d_ns3, y = "out come", xs = c("x value", "group arm"),
+                          method = "logistic")
+ev_lgns <- run_env(rlg_ns$code, d_ns3)
+chk("非语法列名：logistic 生成代码可执行、因子水平与系数一致",
+    is.null(ev_lgns$error) &&
+      grepl('df[["group arm"]] <- factor', rlg_ns$code, fixed = TRUE) &&
+      near(stats::coef(ev_lgns$env$fit), as.numeric(rlg_ns$coefs$estimate), 1e-4))
+d_ns_vif <- d_ns3
+d_ns_vif[["num two"]] <- sin(1:18)
+rvif_ns <- tryCatch(.ggspec_reg_fit(d_ns_vif, y = "blood pressure", xs = c("x value", "num two"),
+                                    method = "lm"), error = function(e) e)
+chk("非语法列名：数值自变量共线性诊断路径可运行", !inherits(rvif_ns, "error") && isTRUE(rvif_ns$ok))
+
+# Fisher：2×2 零格 → 无穷 OR 保留并说明；r×c 才是真正无单一 OR
+d_inf <- data.frame(a = rep(c("r1", "r2"), 2), b = rep(c("c1", "c2"), each = 2))[rep(1:4, c(8, 0, 0, 5)), ]
+r_inf <- .ggspec_stats_test(d_inf, y = "a", group = "b", method = "fisher.test")
+chk("Fisher：2×2 零格的无限 OR 保留为 Inf 并明确说明",
+    length(r_inf$estimate) == 1 && is.infinite(r_inf$estimate) && r_inf$estimate > 0 &&
+      isTRUE(r_inf$extra$infiniteOddsRatio) && isTRUE(r_inf$extra$oddsRatio) &&
+      any(grepl("无穷大|Inf", unlist(r_inf$notes))))
+chk("Fisher：r×c 才记为 NA 并说明无单一 OR",
+    is.na(rf_rxc$estimate) && isFALSE(rf_rxc$extra$infiniteOddsRatio) &&
+      any(grepl("r×c", unlist(rf_rxc$notes))))
+
+# 顶层 pMethod / warnings 字段对所有检验统一存在
+chk("顶层字段：显式 Fisher 也有 pMethod/warnings",
+    identical(rf_rxc$pMethod, "fisher.test") && identical(rf_2x2$pMethod, "fisher.test") &&
+      "warnings" %in% names(rf_rxc) && is.list(rf_rxc$warnings))
+chk("顶层字段：配对 t 也有 pMethod/warnings",
+    identical(r0$pMethod, "t.test.paired") && "warnings" %in% names(r0) && is.list(r0$warnings))
+
+# sig.R：显式重复 yPos 沿 +step 稳定避让，仍保持原始顺序且 y 上限覆盖
+pos_sig <- .ggspec_sig_positions(d_iris, "Sepal.Length", 3, spec = spec_box, x_col = "Species")
+S_sig <- pos_sig$start; T_sig <- pos_sig$step
+marks_dup <- list(
+  list(kind = "text", group1 = "setosa", group2 = "virginica", label = "p = 0.02",
+       yPos = S_sig + T_sig),
+  list(kind = "bracket", group1 = "setosa", group2 = "versicolor", label = "**",
+       yPos = S_sig + T_sig))
+ys_dup <- .ggspec_sig_mark_ys(marks_dup, pos_sig)
+chk("标注去重：重复显式 yPos 第二个沿 +step 避让且顺序保持",
+    length(ys_dup) == 2 && near(ys_dup[1], S_sig + T_sig, 1e-12) &&
+      near(ys_dup[2], S_sig + 2 * T_sig, 1e-12) && !anyDuplicated(round(ys_dup, 8)))
+spec_dup <- spec_box
+spec_dup$sigMarks <- marks_dup
+lines_dup <- .ggspec_sig_lines(spec_dup, marks_dup, d_iris)
+bline <- grep("ggsignif::geom_signif", lines_dup, value = TRUE)
+tline <- grep("stat_pvalue_manual", lines_dup, value = TRUE)
+chk("标注去重：括号与文字图层使用不同 y，且与统一向量一致",
+    length(bline) == 1 && length(tline) == 1 &&
+      grepl(paste0("y_position = c(", format(ys_dup[2], trim = TRUE), ")"), bline, fixed = TRUE) &&
+      grepl(paste0("y.position = c(", format(ys_dup[1], trim = TRUE), ")"), tline, fixed = TRUE))
+marks_auto <- list(
+  list(kind = "bracket", group1 = "setosa", group2 = "versicolor", label = "**"),
+  list(kind = "text", group1 = "setosa", group2 = "virginica", label = "p = 0.02"),
+  list(kind = "bracket", group1 = "versicolor", group2 = "virginica", label = "*"))
+chk("标注去重：无显式 yPos 时仍按原始序号 start + step*(i-1)",
+    near(.ggspec_sig_mark_ys(marks_auto, pos_sig),
+         S_sig + T_sig * (0:2), 1e-12))
+
+# Table1：Date/POSIXct 明确拒绝，不静默分类、不崩溃；按变量取消选择后正常
+d_date_t1 <- data.frame(score = c(10, 12, 12, 10, 7, 8, 9, 11),
+                        arm = factor(rep(c("A", "B"), each = 4)),
+                        visit = as.Date("2026-01-01") + rep(1:4, 2))
+e_date_t1 <- tryCatch(.ggspec_table1(d_date_t1, vars = c("visit", "score"), by = "arm",
+                                     statId = "mean_sd", addP = TRUE), error = function(e) e)
+chk("Table1 Date：明确拒绝并指出列名，不静默当分类",
+    inherits(e_date_t1, "error") && grepl("暂不支持日期/时间列", conditionMessage(e_date_t1)) &&
+      grepl("visit", conditionMessage(e_date_t1), fixed = TRUE))
+ok_date_excluded <- tryCatch(.ggspec_table1(d_date_t1, vars = "score", by = "arm",
+                                            statId = "mean_sd", addP = TRUE), error = function(e) e)
+chk("Table1 Date：取消选择日期列后可正常生成", !inherits(ok_date_excluded, "error") && isTRUE(ok_date_excluded$ok))
+e_base_date <- tryCatch(.ggspec_table1_base(d_date_t1, vars = c("visit", "score"), by = "arm",
+                                            st = st_m, addP = TRUE, includeOverall = FALSE,
+                                            digits = 2L, note = ""), error = function(e) e)
+chk("Table1 Date：直接 base 引擎同样明确拒绝", inherits(e_base_date, "error") &&
+      grepl("暂不支持日期/时间列", conditionMessage(e_base_date)))
+d_posix_t1 <- d_date_t1
+d_posix_t1$visit <- as.POSIXct("2026-01-01 08:00:00", tz = "UTC") + rep(1:4, 2) * 3600
+e_posix_t1 <- tryCatch(.ggspec_table1(d_posix_t1, vars = c("visit", "score"), by = "arm",
+                                      statId = "mean_sd", addP = TRUE), error = function(e) e)
+chk("Table1 POSIXct：明确拒绝而非崩溃于内部错误",
+    inherits(e_posix_t1, "error") && grepl("暂不支持日期/时间列", conditionMessage(e_posix_t1)) &&
+      grepl("visit", conditionMessage(e_posix_t1), fixed = TRUE))
+
+# Table1：gtsummary 与 base 逐变量同检验、同原始 p；生成代码同口径
+x_out <- c(45, 19.77, 21.56, 20.07, 20.13, 21.72, 12, 18.73, 21.51, 21.75, 23.42, 22.56, 22.6, 22.31, 21.64, 23.99)
+d_outp <- data.frame(score = x_out, arm = factor(c("A", rep("B", 7), "A", rep("B", 7))))
+st_m <- .ggspec_t1_stat_by_id("mean_sd")
+rb_out <- .ggspec_table1_base(d_outp, vars = "score", by = "arm", st = st_m, addP = TRUE,
+                              includeOverall = FALSE, digits = 2L, note = "")
+p_t_out <- as.numeric(stats::t.test(score ~ arm, data = d_outp)$p.value)
+chk("Table1 base：两独立组用 Welch t，raw p 与 t.test 一致",
+    near(rb_out$pValues$score, p_t_out, 1e-12))
+if (.ggspec_has_pkg("gtsummary")) {
+  rg_out <- .ggspec_table1(d_outp, vars = "score", by = "arm", statId = "mean_sd",
+                           addP = TRUE, includeOverall = FALSE)
+  chk("Table1 gtsummary：显式 t.test，不再默认 Wilcoxon 翻转结论",
+      identical(rg_out$engine, "gtsummary") &&
+        near(rg_out$pValues$score, p_t_out, 1e-12) &&
+        grepl('list("t.test")', rg_out$code, fixed = TRUE))
+  ev_out <- run_env(rg_out$code, d_outp, dir = tempdir())
+  raw_gts_out <- if (!inherits(ev_out$error, "error") || is.null(ev_out$error)) {
+    tryCatch(get("tbl", envir = ev_out$env)$table_body$p.value, error = function(e) NA_real_)
+  } else NA_real_
+  raw_gts_out <- raw_gts_out[!is.na(raw_gts_out)]
+  chk("Table1 gtsummary：生成代码可执行且 raw p 与 app/base 一致",
+      is.null(ev_out$error) && length(raw_gts_out) == 1 && near(raw_gts_out[1], p_t_out, 1e-10))
+
+  set.seed(9)
+  d_mixp <- data.frame(score = rnorm(30, rep(c(0, 1, 3), each = 10)),
+                       arm = factor(rep(c("a", "b", "c"), each = 10)),
+                       sex = rep(c("M", "F"), 15),
+                       flag = rep(c(TRUE, FALSE), each = 15))
+  rg_mix <- .ggspec_table1(d_mixp, vars = c("score", "sex", "flag"), by = "arm",
+                           statId = "mean_sd", addP = TRUE, includeOverall = TRUE)
+  rb_mix <- .ggspec_table1_base(d_mixp, vars = c("score", "sex", "flag"), by = "arm", st = st_m,
+                                addP = TRUE, includeOverall = TRUE, digits = 2L, note = "")
+  p_oneway <- stats::oneway.test(score ~ arm, data = d_mixp)$p.value
+  p_chisq_sex <- suppressWarnings(stats::chisq.test(table(d_mixp$sex, d_mixp$arm))$p.value)
+  chk("Table1 多组：gtsummary 与 base 的连续/分类 raw p 完全一致（Welch oneway / 卡方）",
+      identical(rg_mix$engine, "gtsummary") &&
+        near(rg_mix$pValues$score, p_oneway, 1e-12) &&
+        near(rg_mix$pValues$score, rb_mix$pValues$score, 1e-12) &&
+        near(rg_mix$pValues$sex, p_chisq_sex, 1e-12) &&
+        near(rg_mix$pValues$sex, rb_mix$pValues$sex, 1e-12) &&
+        near(rg_mix$pValues$flag, rb_mix$pValues$flag, 1e-12) &&
+        grepl('"oneway.test"', rg_mix$code, fixed = TRUE))
+  ev_mix <- run_env(rg_mix$code, d_mixp, dir = tempdir())
+  raw_gts_mix <- if (is.null(ev_mix$error)) {
+    tryCatch(as.numeric(get("tbl", envir = ev_mix$env)$table_body$p.value), error = function(e) numeric(0))
+  } else numeric(0)
+  raw_gts_mix <- raw_gts_mix[is.finite(raw_gts_mix)]
+  chk("Table1 gtsummary 多组：生成代码 raw p 与 app 逐变量一致",
+      is.null(ev_mix$error) && length(raw_gts_mix) == 3 &&
+        near(raw_gts_mix, as.numeric(unlist(rg_mix$pValues[c("score", "sex", "flag")])), 1e-10))
+} else {
+  cat("[SKIP] Table1 gtsummary/base p 值一致性与显式检验回归：未安装 gtsummary\n")
+}
+
+# ============================================================
+# 复审补充（2026-12-21）：estimateText / 公式特殊列名 / Table1 退化变量
+# ============================================================
+cat("\n--- 复审补充回归（2026-12-21）---\n")
+
+# estimateText：所有结果统一标量字符串；无限 OR 在 JSON 中不再只剩 null
+chk("estimateText：有限值/无限值/缺失格式化",
+    identical(.stats_estimate_text(2.5), "2.5") &&
+      identical(.stats_estimate_text(11.109166), "11.1092") &&
+      identical(.stats_estimate_text(Inf), "Inf") &&
+      identical(.stats_estimate_text(-Inf), "-Inf") &&
+      identical(.stats_estimate_text(NA_real_), ""))
+chk("estimateText：配对 t 结果带有限标量文本",
+    length(r0$estimateText) == 1 && is.character(r0$estimateText) &&
+      nzchar(r0$estimateText) && near(as.numeric(r0$estimateText), r0$estimate, 0.000051))
+chk("estimateText：Fisher 无限 OR 保持数值 Inf 且 estimateText='Inf'",
+    length(r_inf$estimate) == 1 && is.infinite(r_inf$estimate) &&
+      identical(r_inf$estimateText, "Inf") &&
+      isTRUE(r_inf$extra$infiniteOddsRatio))
+chk("estimateText：r×c Fisher 无单一 OR 时为空字符串标量",
+    identical(rf_rxc$estimateText, "") && is.na(rf_rxc$estimate))
+if (requireNamespace("jsonlite", quietly = TRUE)) {
+  js_resp <- json_response(list(ok = TRUE, result = r_inf))
+  js_list <- jsonlite::fromJSON(rawToChar(js_resp$body), simplifyVector = FALSE)
+  chk("estimateText：json_response 序列化后 estimate=null 但 estimateText='Inf' 可区分",
+      is.null(js_list$result$estimate) && identical(js_list$result$estimateText, "Inf") &&
+        isTRUE(js_list$result$extra$infiniteOddsRatio) &&
+        grepl('"estimateText":"Inf"', rawToChar(js_resp$body), fixed = TRUE))
+} else {
+  cat("[SKIP] estimateText JSON 序列化回归：未安装 jsonlite\n")
+}
+
+# R 公式特殊列名 "." / "..1" / "..."：选择该列而不是 dot expansion / 报错
+chk("公式特殊名分类：'.'/'..1'/'...' 用 df[[\"...\"]]，普通语法名保持原输出",
+    .stats_is_formula_special(".") && .stats_is_formula_special("..1") &&
+      .stats_is_formula_special("...") && !.stats_is_formula_special(".x") &&
+      identical(.stats_formula_term("."), 'df[["."]]') &&
+      identical(.stats_formula_term("..1"), 'df[["..1"]]') &&
+      identical(.stats_formula_term("..."), 'df[["..."]]') &&
+      identical(.stats_formula_term("x"), "x") &&
+      identical(.reg_formula_term("."), 'df[["."]]') &&
+      identical(.reg_df_col("..."), 'df[["..."]]'))
+
+set.seed(31)
+n_sp <- 24
+d_sp <- data.frame("." = rnorm(n_sp, 10, 2),
+                   "..1" = seq(-1, 1, length.out = n_sp),
+                   "..." = factor(rep(c("a", "b", "c"), each = n_sp / 3)),
+                   "extra" = rnorm(n_sp, 0, 100), check.names = FALSE)
+ra_sp <- .ggspec_stats_test(d_sp, y = ".", group = "...", method = "aov")
+ev_asp <- run_env(ra_sp$code, d_sp)
+p_aov_sp <- summary(stats::aov(d_sp[["."]] ~ factor(d_sp[["..."]])))[[1]][["Pr(>F)"]][1]
+chk("特殊列名 ANOVA：只使用所选 y='.'/group='...'，app 与生成代码均正确",
+    near(ra_sp$p, p_aov_sp, 1e-12) && grepl('df[["."]]', ra_sp$code, fixed = TRUE) &&
+      grepl('df[["..."]]', ra_sp$code, fixed = TRUE) &&
+      is.null(ev_asp$error) &&
+      near(summary(ev_asp$env$fit)[[1]][["Pr(>F)"]][1], p_aov_sp, 1e-12))
+rk_sp <- .ggspec_stats_test(d_sp, y = ".", group = "...", method = "kruskal.test")
+ev_ksp <- run_env(rk_sp$code, d_sp)
+p_kw_sp <- stats::kruskal.test(d_sp[["."]], factor(d_sp[["..."]]))$p.value
+chk("特殊列名 Kruskal：app 与生成代码均复现且不把 '.' 展开为全部列",
+    near(rk_sp$p, p_kw_sp, 1e-12) && is.null(ev_ksp$error) &&
+      near(ev_ksp$value$p.value, p_kw_sp, 1e-12) &&
+      grepl('kruskal.test(df[["."]] ~ df[["..."]]', rk_sp$code, fixed = TRUE))
+rc_sp <- .ggspec_stats_test(d_sp, y = ".", x = "..1", method = "cor.test")
+ev_csp <- run_env(rc_sp$code, d_sp)
+ct_sp <- stats::cor.test(d_sp[["."]], d_sp[["..1"]])
+chk("特殊列名相关：app 与生成代码复现 r/p",
+    near(rc_sp$p, ct_sp$p.value, 1e-12) && near(rc_sp$estimate, as.numeric(ct_sp$estimate), 1e-12) &&
+      is.null(ev_csp$error) && near(ev_csp$value$p.value, ct_sp$p.value, 1e-12))
+
+rlm_sp <- .ggspec_reg_fit(d_sp, y = ".", xs = "..1", method = "lm")
+ev_lsp <- run_env(rlm_sp$code, d_sp)
+ref_lsp <- stats::lm(d_sp[["."]] ~ d_sp[["..1"]])
+chk("特殊列名 lm：y='.' 只按该列及所选 '..1' 拟合（2 系数），生成代码一致",
+    isTRUE(rlm_sp$ok) && nrow(rlm_sp$coefs) == 2 &&
+      near(rlm_sp$coefs$estimate, stats::coef(ref_lsp), 1e-4) &&
+      is.null(ev_lsp$error) &&
+      near(stats::coef(ev_lsp$env$fit), stats::coef(ref_lsp), 1e-4) &&
+      grepl('fit <- lm(df[["."]] ~ df[["..1"]], data = df)', rlm_sp$code, fixed = TRUE))
+rlm_sp2 <- .ggspec_reg_fit(d_sp, y = ".", xs = c("...", "..1"), method = "lm")
+ev_lsp2 <- run_env(rlm_sp2$code, d_sp)
+ref_lsp2 <- stats::lm(d_sp[["."]] ~ d_sp[["..."]] + d_sp[["..1"]])
+chk("特殊列名 lm：'...'（三水平因子）与 '..1' 作为自变量不触发参数展开，4 系数一致且未纳入 extra",
+    nrow(rlm_sp2$coefs) == 4 &&
+      near(rlm_sp2$coefs$estimate, stats::coef(ref_lsp2), 1e-4) &&
+      is.null(ev_lsp2$error) && near(stats::coef(ev_lsp2$env$fit), stats::coef(ref_lsp2), 1e-4))
+
+set.seed(32)
+n_spl <- 48
+lp_spl <- rnorm(n_spl)
+d_spl <- data.frame("." = lp_spl, "..1" = rnorm(n_spl),
+                    "..." = factor(ifelse(stats::runif(n_spl) < stats::plogis(0.8 * lp_spl), "Yes", "No")),
+                    "extra" = rnorm(n_spl), check.names = FALSE)
+rlg_sp <- .ggspec_reg_fit(d_spl, y = "...", xs = c(".", "..1"), method = "logistic")
+ev_lgsp <- run_env(rlg_sp$code, d_spl)
+chk("特殊列名 logistic：结局 '...' 与自变量 '.'/'..1' 的 App 拟合和生成代码系数一致",
+    isTRUE(rlg_sp$ok) && nrow(rlg_sp$coefs) == 3 &&
+      is.null(ev_lgsp$error) &&
+      near(stats::coef(ev_lgsp$env$fit), as.numeric(rlg_sp$coefs$estimate), 1e-4) &&
+      grepl('df[["..."]] <- factor(df[["..."]], levels', rlg_sp$code, fixed = TRUE))
+d_spv <- data.frame("." = rnorm(30), "..1" = rnorm(30), "..." = rnorm(30), check.names = FALSE)
+rv_sp <- tryCatch(.ggspec_reg_fit(d_spv, y = ".", xs = c("..1", "..."), method = "lm"),
+                  error = function(e) e)
+chk("特殊列名：回归共线性诊断辅助公式不报错", !inherits(rv_sp, "error") && isTRUE(rv_sp$ok))
+
+# Table1：退化分类/常量数值变量统一 p=NA、显示 —、pValues 保留键、诊断入 warnings/notes
+set.seed(1)
+n_deg <- 12
+d_deg <- data.frame(score = rep(5, n_deg), arm = factor(rep(c("A", "B"), each = 6)))
+d_deg$fac1 <- factor(rep("only", n_deg))
+d_deg$fac1u <- factor(rep("only", n_deg), levels = c("only", "unused"))
+d_deg$char1 <- "same"
+d_deg$grp2 <- factor(rep(c("x", "y"), each = 6))
+d_deg$facbin <- factor(rep(c("a", "b"), 6))
+d_deg$num2 <- rep(c(1, 2, 3, 4, 5, 6), 2)
+d_deg$num_sameBy <- rep(c(1, 2), each = 6)
+vars_deg <- c("score", "fac1", "fac1u", "char1", "grp2", "facbin", "num2", "num_sameBy")
+deg_names <- c("score", "fac1", "fac1u", "char1", "num_sameBy")
+nondeg_names <- c("grp2", "facbin", "num2")
+rb_deg <- .ggspec_table1_base(d_deg, vars = vars_deg, by = "arm", st = st_m,
+                              addP = TRUE, includeOverall = FALSE, digits = 2L, note = "")
+chk("Table1 base 退化：pValues 保留全部变量键且退化变量为 NA",
+    setequal(names(rb_deg$pValues), vars_deg) &&
+      all(vapply(deg_names, function(v) is.na(rb_deg$pValues[[v]]), logical(1))) &&
+      all(vapply(nondeg_names, function(v) is.finite(rb_deg$pValues[[v]]), logical(1))))
+chk("Table1 base 退化：退化变量 p 显示 —，warnings/notes 有诊断",
+    all(rb_deg$table[["p 值"]][rb_deg$table[["特征"]] %in% deg_names] == "—") &&
+      length(rb_deg$warnings) >= length(deg_names) &&
+      any(grepl("退化变量未做检验", unlist(rb_deg$notes))))
+
+if (.ggspec_has_pkg("gtsummary")) {
+  rg_deg <- .ggspec_table1(d_deg, vars = vars_deg, by = "arm", statId = "mean_sd",
+                           addP = TRUE, includeOverall = FALSE)
+  p_col_deg <- grep("p", names(rg_deg$table), ignore.case = TRUE, value = TRUE)
+  ev_deg <- run_env(rg_deg$code, d_deg, dir = tempdir())
+  raw_deg <- if (is.null(ev_deg$error)) {
+    tryCatch(as.numeric(get("tbl", envir = ev_deg$env)$table_body$p.value),
+             error = function(e) numeric(0))
+  } else numeric(0)
+  chk("Table1 gtsummary 退化：单水平分类/常量数值 p=NA 且 pValues 保留全部键",
+      identical(rg_deg$engine, "gtsummary") &&
+        setequal(names(rg_deg$pValues), vars_deg) &&
+        all(vapply(deg_names, function(v) is.na(rg_deg$pValues[[v]]), logical(1))) &&
+        all(vapply(nondeg_names, function(v) is.finite(rg_deg$pValues[[v]]), logical(1))))
+  chk("Table1 两引擎退化：非退化变量 p 一致、退化变量表格显示 —",
+      all(vapply(nondeg_names, function(v) near(rg_deg$pValues[[v]], rb_deg$pValues[[v]], 1e-12),
+                 logical(1))) &&
+        length(p_col_deg) >= 1 &&
+        all(rg_deg$table[[p_col_deg[1]]][trimws(as.character(rg_deg$table[[1]])) %in% deg_names] == "—"))
+  chk("Table1 gtsummary 退化：add_p 诊断/退化说明进入 warnings 与 notes",
+      length(rg_deg$warnings) >= length(deg_names) &&
+        any(grepl("退化变量未做检验", unlist(rg_deg$notes))) &&
+        any(grepl("observed|levels|constant|退化|至少 2|不足 2", unlist(rg_deg$warnings), ignore.case = TRUE)))
+  chk("Table1 gtsummary 退化：生成代码可执行，raw p 仅非退化变量有限且与 app 一致",
+      is.null(ev_deg$error) && length(raw_deg) == nrow(rg_deg$table) &&
+        sum(!is.na(raw_deg)) == length(nondeg_names) &&
+        near(raw_deg[!is.na(raw_deg)],
+             as.numeric(unlist(rg_deg$pValues[nondeg_names])), 1e-12))
+  d_alldeg <- data.frame(score = rep(5, n_deg), const = factor(rep("x", n_deg)),
+                         arm = factor(rep(c("A", "B"), each = 6)))
+  radeg <- .ggspec_table1(d_alldeg, vars = c("score", "const"), by = "arm",
+                          statId = "mean_sd", addP = TRUE)
+  chk("Table1 gtsummary 全退化：仍输出 p 列且全为 —/NA，键齐全",
+      identical(radeg$engine, "gtsummary") && setequal(names(radeg$pValues), c("score", "const")) &&
+        all(is.na(unlist(radeg$pValues))) &&
+        any(grepl("p", names(radeg$table), ignore.case = TRUE)) &&
+        all(radeg$table[[grep("p", names(radeg$table), ignore.case = TRUE)[1]]] == "—"))
+} else {
+  cat("[SKIP] Table1 gtsummary 退化变量回归：未安装 gtsummary\n")
+}
 
 cat(sprintf("\n===== 审查统计修复回归: %d 通过 / %d 失败 =====\n", pass, fail))
 quit(status = if (fail > 0) 1L else 0L)

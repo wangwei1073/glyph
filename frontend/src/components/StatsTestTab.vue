@@ -3,7 +3,8 @@
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { statsTest } from '../api'
-import { copyText, num, pval, stars } from '../statsShared'
+import { copyText, num, pval, stars, formatEstimate } from '../statsShared'
+import { createRequestGate } from '../statsRequest'
 
 const props = defineProps({
   numericCols: { type: Array, default: () => [] },
@@ -59,25 +60,44 @@ const sigClass = computed(() => {
   return Number(p) < 0.05 ? 'sig' : 'ns'
 })
 
+// 实际检验请求的门卫（序号 + 输入指纹）：source/prep/方法/变量任一变化都使在飞响应过期
+const testRunKey = computed(() => JSON.stringify([
+  props.source, props.prep, testMethod.value, testY.value, testX.value, testGroup.value
+]))
+const testGate = createRequestGate(() => testRunKey.value)
+watch(testRunKey, () => {
+  testGate.cancel()
+  testRunning.value = false
+  result.value = null
+  tabError.value = ''
+})
+
 async function runTest() {
   if (!canRunTest.value) { ElMessage.warning('请先选择检验所需的变量'); return }
   if (!isCorr.value && testY.value === testGroup.value) {
     ElMessage.warning('数值变量与分组变量不能是同一列'); return
   }
+  const ticket = testGate.begin()
+  const corr = isCorr.value
+  const opts = {
+    y: testY.value,
+    x: corr ? testX.value : '',
+    group: corr ? '' : testGroup.value,
+    method: testMethod.value
+  }
   testRunning.value = true
   tabError.value = ''
   try {
-    result.value = await statsTest(props.source, props.prep, {
-      y: testY.value,
-      x: isCorr.value ? testX.value : '',
-      group: isCorr.value ? '' : testGroup.value,
-      method: testMethod.value
-    })
+    const res = await statsTest(props.source, props.prep, opts)
+    // 过期响应：绝不写 result / tabError，也不动 loading
+    if (!testGate.isCurrent(ticket)) return
+    result.value = res
   } catch (e) {
+    if (!testGate.isCurrent(ticket)) return
     tabError.value = e.message
     result.value = null
   } finally {
-    testRunning.value = false
+    if (testGate.isLatest(ticket)) testRunning.value = false
   }
 }
 </script>
@@ -148,7 +168,7 @@ async function runTest() {
             <div class="tm">
               <span class="tm-l">{{ result.estimateName || '统计量' }}</span>
               <span class="tm-v gg-mono">
-                {{ result.estimateName ? num(result.estimate) : num(result.statistic) }}
+                {{ result.estimateName ? formatEstimate(result) : num(result.statistic) }}
               </span>
             </div>
             <div class="tm">

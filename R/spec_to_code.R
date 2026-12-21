@@ -197,7 +197,25 @@
   vars_of <- function(vs) {
     vs <- vs[vapply(vs, function(v) has_val(v), logical(1))]
     if (!length(vs)) return(NULL)
-    paste0("vars(", paste(vapply(vs, as.character, ""), collapse = ", "), ")")
+    parts <- vapply(vs, function(v) {
+      if (is_expr_spec(v)) return(enc2utf8(as.character(v$expr)))
+      if (is.list(v)) {
+        if (!is.null(v$expr)) return(enc2utf8(as.character(v$expr)))
+        if (!is.null(v$map)) {
+          key <- as.character(v$map)[1]
+          return(if (!is.na(key) && nzchar(key)) r_backtick(key) else "")
+        }
+        if (!is.null(v$value)) return(r_literal(v$value))
+      }
+      key <- as.character(v)[1]
+      if (is.na(key) || !nzchar(trimws(key))) return("")
+      # 前端 facet 下拉传来的纯字符串一律是列名（含 "." / "~grp" 等字面列名）；
+      # 公式/表达式只能通过 {expr: "..."} 表示，不能用字符串猜测公式。
+      r_backtick(key)
+    }, character(1))
+    parts <- parts[nzchar(parts)]
+    if (!length(parts)) return(NULL)
+    paste0("vars(", paste(parts, collapse = ", "), ")")
   }
   args <- list()
   if (identical(facet$type, "wrap")) {
@@ -434,7 +452,12 @@
   }
   lit_typed <- function(v, proto, row_ins = FALSE) {
     if (is.null(proto)) return(lit(v))
-    if (is.null(v) || length(v) == 0 || (length(v) == 1 && is.na(v))) return(na_lit(proto))
+    if (is.null(v) || length(v) == 0) {
+      # rowIns 引擎的特殊语义：NULL / 缺失值在 character 列写 ""，其余列写 NA
+      if (row_ins && is.character(proto)) return('""')
+      return(na_lit(proto))
+    }
+    if (length(v) == 1 && is.na(v)) return(na_lit(proto))
     if (is.factor(proto)) {
       if (!row_ins && (identical(v, "") || identical(v, "NA"))) return(na_lit(proto))
       return(r_string(as.character(v)))
@@ -468,10 +491,15 @@
                                format(as.numeric(op$rid), trim = TRUE), ", ]"))
     } else if (kind == "rowIns") {
       vals <- op$values %||% list()
-      parts <- character(0)
+      part_exprs <- character(0)
+      part_names <- character(0)
       level_lines <- character(0)
-      for (col in names(vals)) {
-        if (identical(col, ".gg_rid")) next
+      # 按数据框原型的全部用户列输出（values 未提供的列也补上），
+      # 不再用 `列名 = 值` 作为 data.frame() 命名参数：row.names/check.names 等
+      # 列名会被 R 当成形参吞掉或直接报多重匹配错误。
+      cols <- if (!is.null(protos)) setdiff(names(protos), ".gg_rid")
+              else setdiff(names(vals), ".gg_rid")
+      for (col in cols) {
         proto <- if (!is.null(protos)) protos[[col]] else NULL
         v <- vals[[col]]
         if (!is.null(proto) && is.factor(proto)) {
@@ -491,17 +519,21 @@
             sprintf("factor(%s, levels = levels(%s)%s)", r_string(ch), col_code,
                     if (is.ordered(proto)) ", ordered = TRUE" else "")
           }
-          parts <- c(parts, paste0(r_backtick(col), " = ", vcode))
+          part_exprs <- c(part_exprs, vcode)
         } else {
-          parts <- c(parts, paste0(r_backtick(col), " = ", lit_typed(v, proto, row_ins = TRUE)))
+          part_exprs <- c(part_exprs, lit_typed(v, proto, row_ins = TRUE))
         }
+        part_names <- c(part_names, col)
       }
-      if (!length(parts)) next  # 不能 return()：那会把前面累积的编辑语句一起丢掉
+      if (!length(part_exprs) && is.null(protos)) next  # 不能 return()：会把前面的编辑语句一起丢掉
       lines <- c(lines, level_lines)
-      parts <- c(parts, paste0(".gg_rid = max(c(0L, ", df_name, "$.gg_rid), na.rm = TRUE) + 1L"))
-      lines <- c(lines, paste0(df_name, " <- rbind(", df_name, ", data.frame(",
-                               paste(parts, collapse = ", "),
-                               ", stringsAsFactors = FALSE, check.names = FALSE))"))
+      part_exprs <- c(part_exprs, sprintf("max(c(0L, %s$.gg_rid), na.rm = TRUE) + 1L", df_name))
+      part_names <- c(part_names, ".gg_rid")
+      new_row <- sprintf(
+        "structure(list(%s), names = c(%s), class = \"data.frame\", row.names = c(NA_integer_, -1L))",
+        paste(part_exprs, collapse = ", "),
+        paste(vapply(part_names, r_string, character(1)), collapse = ", "))
+      lines <- c(lines, paste0(df_name, " <- rbind(", df_name, ", ", new_row, ")"))
     } else if (kind == "colRen" && has_val(op$from) && has_val(op$to)) {
       lines <- c(lines, paste0("names(", df_name, ")[names(", df_name, ") == ",
                                r_string(op$from), "] <- ", r_string(op$to)))
@@ -516,23 +548,24 @@
   lines
 }
 
-# 用户数据内联为 data.frame 的列代码（保留非语法列名/因子/日期/整数等类型）
-.inline_col_code <- function(x, nm) {
+# 用户数据内联为 data.frame 的列值表达式（保留因子/日期/整数等类型；
+# 列名由外层 structure(list(...), names=...) 统一设置，避免 data.frame() 形参吞噬列名）
+.inline_col_code <- function(x, nm = NULL) {
+  tz <- attr(x, "tzone")
+  tz <- if (is.null(tz) || !length(tz) || is.na(tz[1])) "" else as.character(tz[1])
   if (is.factor(x)) {
     vals <- vapply(as.character(x), function(v) if (is.na(v)) "NA_character_" else r_string(v), character(1))
     lv <- vapply(levels(x), r_string, character(1))
-    return(paste0(r_backtick(nm), " = factor(c(", paste(vals, collapse = ", "),
+    return(paste0("factor(c(", paste(vals, collapse = ", "),
                   "), levels = c(", paste(lv, collapse = ", "), ")",
                   if (is.ordered(x)) ", ordered = TRUE" else "", ")"))
   }
   if (!length(x)) {
     empty <- if (is.character(x)) "character(0)" else if (is.integer(x)) "integer(0)" else
       if (is.logical(x)) "logical(0)" else if (inherits(x, "Date")) "as.Date(character(0))" else
-      if (inherits(x, "POSIXct")) "as.POSIXct(character(0))" else "numeric(0)"
-    return(paste0(r_backtick(nm), " = ", empty))
+      if (inherits(x, "POSIXct")) sprintf("as.POSIXct(character(0), tz = %s)", r_string(tz)) else "numeric(0)"
+    return(empty)
   }
-  tz <- attr(x, "tzone")
-  tz <- if (is.null(tz) || !length(tz) || is.na(tz[1])) "" else as.character(tz[1])
   vals <- vapply(seq_along(x), function(i) {
     v <- x[i]
     if (is.na(v)) {
@@ -553,7 +586,7 @@
     if (is.numeric(x)) return(.num_literal(v))
     r_string(as.character(v))
   }, character(1))
-  paste0(r_backtick(nm), " = c(", paste(vals, collapse = ", "), ")")
+  paste0("c(", paste(vals, collapse = ", "), ")")
 }
 
 # 数据赋值行 + 加工代码。加工段直接由唯一的数据准备引擎（collect=TRUE）产出，
@@ -567,9 +600,14 @@
     lines <- c(lines, paste0(df_name, " <- ", src$name))
     raw <- tryCatch(dataset_load(src$name), error = function(e) NULL)
   } else if (identical(src$type, "user") && !is.null(data_file) && nzchar(data_file)) {
-    # 可复现包：数据随包导出为 CSV，代码直接读同目录文件（check.names=FALSE 保留原表头）
-    lines <- c(lines, sprintf('%s <- read.csv("%s", stringsAsFactors = FALSE, check.names = FALSE, encoding = "UTF-8")',
-                              df_name, data_file))
+    # 可复现包：优先读同目录的类型化 RDS（完整保留因子/日期/时区/NA/精度）；
+    # 若调用方仍传 CSV 路径则保持旧的 read.csv 行为。
+    if (grepl("\\.rds$", data_file, ignore.case = TRUE)) {
+      lines <- c(lines, sprintf("%s <- readRDS(%s)", df_name, r_string(data_file)))
+    } else {
+      lines <- c(lines, sprintf('%s <- read.csv(%s, stringsAsFactors = FALSE, check.names = FALSE, encoding = "UTF-8")',
+                                df_name, r_string(data_file)))
+    }
     raw <- tryCatch(state$data_store$get(src_id_of(src)), error = function(e) NULL)
   } else if (identical(src$type, "user")) {
     d <- tryCatch(state$data_store$get(src_id_of(src)), error = function(e) NULL)
@@ -581,11 +619,26 @@
       # 内部锚列 .gg_rid 不内联给用户，改由下方统一的锚行语句补上
       keep_cols <- setdiff(names(d), ".gg_rid")
       if (length(keep_cols)) {
-        cols <- vapply(keep_cols, function(nm) .inline_col_code(d[[nm]], nm), character(1))
-        lines <- c(lines, paste0(df_name, " <- data.frame(\n  ", paste(cols, collapse = ",\n  "),
-                                 ",\n  check.names = FALSE\n)"))
+        vals <- vapply(keep_cols, function(nm) .inline_col_code(d[[nm]]), character(1))
+        row_names <- if (nrow(d) > 0L) sprintf("c(NA_integer_, -%dL)", nrow(d)) else "integer(0)"
+        lines <- c(lines, paste0(
+          df_name, " <- structure(list(\n  ", paste(vals, collapse = ",\n  "),
+          "\n), names = c(", paste(vapply(keep_cols, r_string, character(1)), collapse = ", "),
+          "), class = \"data.frame\", row.names = ", row_names, ")"))
+      } else if (".gg_rid" %in% names(d)) {
+        # 零个用户列但有行数：只保留 .gg_rid 也必须构造出同 nrow 的数据框，
+        # 否则后续 nrow(df)/筛选/抽样/rowIns 会从 0 行开始与引擎漂移。
+        rid_vals <- .inline_col_code(d[[".gg_rid"]])
+        row_names <- if (nrow(d) > 0L) sprintf("c(NA_integer_, -%dL)", nrow(d)) else "integer(0)"
+        lines <- c(lines, paste0(
+          df_name, " <- structure(list(", rid_vals, "), names = \".gg_rid\", ",
+          "class = \"data.frame\", row.names = ", row_names, ")"))
       } else {
-        lines <- c(lines, paste0(df_name, " <- data.frame()"))
+        n_rows <- nrow(d) %||% 0L
+        row_names <- if (n_rows > 0L) sprintf("c(NA_integer_, -%dL)", n_rows) else "integer(0)"
+        lines <- c(lines, paste0(
+          df_name, " <- structure(list(), names = character(0), class = \"data.frame\", row.names = ",
+          row_names, ")"))
       }
     } else {
       lines <- c(lines, 'df <- read.csv("your_data.csv", check.names = FALSE)  # TODO: 替换为实际数据文件路径')
@@ -603,19 +656,24 @@
   }
   # 数据加工：直接复用准备引擎生成的代码（不要在这里另写一份实现）
   prep_df <- NULL
+  prep_errors <- character(0)
   if (!is.null(raw)) {
     had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
     old_seed <- if (had_seed) get(".Random.seed", envir = .GlobalEnv, inherits = FALSE) else NULL
     prep_res <- tryCatch(.prep_run(raw, prep, collect = TRUE, df_name = df_name),
-                         error = function(e) NULL)
+                         error = function(e) e)
     if (had_seed) assign(".Random.seed", old_seed, envir = .GlobalEnv)
     else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) rm(".Random.seed", envir = .GlobalEnv)
-    if (!is.null(prep_res)) {
+    if (inherits(prep_res, "error")) {
+      prep_errors <- c(prep_errors, paste0("数据准备: ", conditionMessage(prep_res)))
+    } else if (!is.null(prep_res)) {
       lines <- c(lines, prep_res$code)
       prep_df <- prep_res$df
+      prep_errors <- c(prep_errors, prep_res$prepErrors %||% character(0))
     }
   }
   if (length(edits)) lines <- c(lines, .edits_code_lines(edits, df_name, prep_df))
+  attr(lines, "prepErrors") <- prep_errors
   lines
 }
 
@@ -664,7 +722,9 @@
   has_reset <- any(vapply(spec$layers %||% list(),
                           function(l) length(l$resetScale %||% character(0)) > 0, logical(1)))
   if (has_reset && .ggspec_has_pkg("ggnewscale")) used <- c(used, "ggnewscale")
-  vapply(setdiff(unique(used), "ggplot2"), function(p) paste0("library(", p, ")"), character(1)) |> unname()
+  c("library(ggplot2)",
+    vapply(setdiff(unique(used), "ggplot2"), function(p) paste0("library(", p, ")"), character(1))) |>
+    unname()
 }
 
 # ggplot 级 aes 提升判定：单层，或多层 aes 完全一致且全部继承
@@ -697,6 +757,8 @@ spec_to_code <- function(spec, meta, state, var_name = "p", df_name = "df",
   layers <- spec$layers %||% list()
 
   data_lines <- if (include_data) .data_lines(spec, state, df_name, data_file) else character(0)
+  prep_errors <- as.character(attr(data_lines, "prepErrors") %||% character(0))
+  if (length(prep_errors)) warns <- c(warns, prep_errors)
 
   g_aes <- .ggplot_aes(layers)
   plot_args <- df_name
@@ -790,6 +852,7 @@ spec_to_code <- function(spec, meta, state, var_name = "p", df_name = "df",
   eval_code <- paste(lines_eval, collapse = "\n")
   Encoding(code) <- "UTF-8"; Encoding(eval_code) <- "UTF-8"
   list(code = code, eval_code = eval_code, warnings = warns,
+       prepErrors = prep_errors,
        packages = .package_lines(spec, meta))
 }
 
@@ -948,8 +1011,9 @@ ggspec_compose_code <- function(combine, meta, state) {
   }
 
   # 收集图例时 guides 参数一起给 plot_layout —— patchwork 支持 guides="collect"
-  pkg_lines <- vapply(setdiff(unique(pkgs), "ggplot2"),
-                      function(pk) paste0("library(", pk, ")"), character(1)) |> unname()
+  pkg_lines <- c("library(ggplot2)",
+                 vapply(setdiff(unique(pkgs), "ggplot2"),
+                        function(pk) paste0("library(", pk, ")"), character(1))) |> unname()
 
   code <- paste(c(pkg_lines, chunks_display, paste0("p <- ", expr), "p"), collapse = "\n")
   eval_code <- paste(c(pkg_lines, chunks_eval, paste0("p <- ", expr), "p"), collapse = "\n")

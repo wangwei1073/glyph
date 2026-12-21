@@ -6,6 +6,7 @@ import { useSpecStore } from '../stores/spec'
 import { usePinStore } from '../stores/pins'
 import { buildPrep } from '../stores/data'
 import { formatCode, exportFullScript, downloadBlob } from '../api'
+import { scriptExportPinId } from '../pinScope'
 import CodeEditor from './CodeEditor.vue'
 
 const spec = useSpecStore()
@@ -51,7 +52,10 @@ function downloadCode() {
 async function downloadScript() {
   if (!rawCode.value.trim()) return ElMessage.warning('代码为空')
   try {
-    const res = await exportFullScript(spec.spec, rawCode.value)
+    // 只有当前 last 确实是代码图、且编辑器文本仍是这份已渲染代码时才绑定 pin 快照：
+    // 未「载入编辑器」或已编辑未重新运行的内容不能被错误地按旧 pin 的数据快照导出。
+    const pinId = scriptExportPinId(spec.last, spec.codePinId, rawCode.value)
+    const res = await exportFullScript(spec.spec, rawCode.value, pinId)
     if (!res.ok) throw new Error(res.error || '生成失败')
     downloadBlob(new Blob([res.script], { type: 'text/plain;charset=utf-8' }),
                  res.filename || 'figure.R')
@@ -121,6 +125,8 @@ async function runCode(code, successMsg = '渲染成功') {
     // 走 store.runCode：设定显式代码模式意图（并作废在飞的旧渲染）、
     // 代码图模式打开时自动带上 codePinId（按该图库条目的数据快照渲染）。
     const res = await spec.runCode(code)
+    // 过期/被 renderNow/backToSpec/下一次运行取代：静默，不按旧 res.ok 弹相反成功/失败提示
+    if (res && res.superseded) return
     if (res && res.ok) {
       ElMessage.success(`${successMsg} (${res.elapsedMs}ms)`)
     } else {

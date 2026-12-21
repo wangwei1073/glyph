@@ -62,7 +62,52 @@ MIME_MAP <- c(
     return(list(df = NULL, err = paste0("数据快照读取失败: ", conditionMessage(d)),
                 found = TRUE))
   }
+  # RDS 可被写坏/替换成任意对象：只有 data.frame 才是合法代码图数据快照；
+  # 标量/向量等“能 readRDS 成功但不是数据框”的文件同样按损坏处理。
+  if (!is.data.frame(d)) {
+    cls <- class(d)[1]
+    if (is.na(cls) || !nzchar(cls)) cls <- typeof(d)
+    return(list(df = NULL,
+                err = sprintf("数据快照格式无效：需要 data.frame，实际为 %s", cls),
+                found = TRUE))
+  }
   list(df = d, err = NULL, found = TRUE)
+}
+
+# 校验请求里的 pinId：空/缺失返回 ok=TRUE,id=""；非空必须形如 P<数字>。
+.norm_pin_id <- function(x) {
+  v <- tryCatch(as.character(x %||% "")[1], error = function(e) "")
+  if (!length(v) || is.na(v)) v <- ""
+  v <- trimws(v)
+  if (nzchar(v) && !grepl("^P[0-9]+$", v)) return(list(ok = FALSE, id = ""))
+  list(ok = TRUE, id = v)
+}
+
+# 代码图/原始代码求值用的数据（只读，不写共享 state$raw_data）：
+#   · 带 pinId 且图库快照存在 → 用保存时的数据快照（渲染/导出/检查/打包同源）；
+#   · 快照缺失/损坏 → 按当前 spec 解析作回退，并附带快照错误提示；
+#   · 无 pinId → 按当前 spec 解析。
+# 返回 list(df, err, from_pin)：from_pin 仅表示本次确实用了图库快照。
+.scene_data <- function(state, spec, pin_id = "") {
+  fallback <- function(extra_err = NULL) {
+    rr <- tryCatch(list(df = ggspec_resolve_data(spec, state), err = NULL),
+                   error = function(e) list(df = NULL, err = conditionMessage(e)))
+    warning <- if (nzchar(extra_err %||% "")) extra_err else NULL
+    if (!is.null(rr$err) && !is.null(warning)) {
+      rr$err <- paste0(rr$err, "；", warning)
+    }
+    # warning 独立保留：即使 spec 回退成功，调用方/响应也能看到快照不可用，
+    # 不再静默把另一份当前数据当作代码图快照使用。
+    list(df = rr$df, err = rr$err, warning = warning, from_pin = FALSE)
+  }
+  if (nzchar(pin_id)) {
+    snap <- .pin_snapshot_load(state$pin_store, pin_id)
+    if (!is.null(snap$df)) {
+      return(list(df = snap$df, err = NULL, warning = NULL, from_pin = TRUE))
+    }
+    return(fallback(snap$err %||% ""))
+  }
+  fallback(NULL)
 }
 
 .query_param <- function(req, key) {
@@ -341,6 +386,14 @@ ggspec_api_app <- function(state) {
         error = function(e) e)
       if (inherits(res, "error")) return(json_error(conditionMessage(res), 400))
       return(json_response(list(ok = TRUE, preview = res)))
+    }
+    # 取消导入向导：释放该会话的上传临时文件。幂等：会话不存在/已提交/已过期均返回 ok。
+    if (path == "/api/import/cancel" && method == "POST") {
+      tok <- tryCatch(as.character(body$token %||% "")[1], error = function(e) "")
+      if (length(tok) && !is.na(tok) && nzchar(tok)) {
+        tryCatch(import_cancel(tok), error = function(e) NULL)
+      }
+      return(json_response(list(ok = TRUE)))
     }
     if (path == "/api/import/commit" && method == "POST") {
       res <- tryCatch(
@@ -769,6 +822,12 @@ ggspec_api_app <- function(state) {
       spec <- body$spec %||% list()
       res <- tryCatch(spec_to_code(spec, state$meta, state), error = function(e) e)
       if (inherits(res, "error")) return(json_error(conditionMessage(res), 400))
+      # 数据准备有出错步骤时不能把“少了几步、仍可 eval”的残缺代码当成功返回：
+      # 严格渲染路径本身会报错，展示/导出代码必须同样明确失败。
+      pe <- res$prepErrors %||% character(0)
+      if (length(pe)) {
+        return(json_error(paste0("数据准备出错：", paste(as.character(pe), collapse = "；")), 400))
+      }
       return(json_response(list(ok = TRUE, code = res$code, warnings = res$warnings)))
     }
 
@@ -785,24 +844,54 @@ ggspec_api_app <- function(state) {
     }
     ## ---- MedSuite 结果契约（P1-12）：出图结果 -> ResultSchema v1 ----
     if (path == "/api/contract" && method == "POST") {
-      title <- as.character(unlist(body$title %||% "", use.names = FALSE))
-      title <- if (length(title)) title[1] else ""
-      files <- as.character(unlist(body$files %||% list(), use.names = FALSE))
-      code <- paste(as.character(unlist(body$code %||% "", use.names = FALSE)), collapse = "\n")
+      # 严格类型守卫：契约字段在进入 builder/validator 之前不能被 unlist/as.character
+      # 静默强转（否则 files:true、snap:123、geoms:7 会被转成看似合法的字符串并零告警）。
+      arg_err <- function(msg) json_error(paste0("契约参数错误：", msg), 400)
+      opt_str <- function(x, field, default = "") {
+        if (is.null(x)) return(list(ok = TRUE, val = default))
+        if (is.character(x) && length(x) == 1L && !is.na(x)) return(list(ok = TRUE, val = x))
+        list(ok = FALSE, msg = sprintf("%s 必须是字符串", field))
+      }
+      str_arr <- function(x, field, default = character(0)) {
+        if (is.null(x)) return(list(ok = TRUE, val = default))
+        if (is.character(x) && !anyNA(x) && is.null(names(x))) return(list(ok = TRUE, val = x))
+        if (is.list(x) && is.null(names(x))) {
+          if (!length(x)) return(list(ok = TRUE, val = character(0)))
+          good <- vapply(x, function(el) is.character(el) && length(el) == 1L && !is.na(el),
+                         logical(1))
+          if (all(good)) return(list(ok = TRUE, val = unlist(x, use.names = FALSE)))
+        }
+        list(ok = FALSE, msg = sprintf("%s 必须是字符串或字符串数组", field))
+      }
+      r <- opt_str(body$title, "title", "")
+      if (!r$ok) return(arg_err(r$msg)); title <- r$val
+      r <- str_arr(body$files, "files")
+      if (!r$ok) return(arg_err(r$msg)); files <- r$val
+      r <- opt_str(body$code, "code", "")
+      if (!r$ok) return(arg_err(r$msg)); code <- r$val
       spec <- body$spec %||% NULL
       if (is.character(spec) && length(spec) == 1L) {
         spec <- tryCatch(jsonlite::fromJSON(spec, simplifyVector = FALSE),
                          error = function(e) e)
         if (inherits(spec, "error")) return(json_error("spec 解析失败", 400))
-      } else if (!is.null(spec) && !is.list(spec)) {
+      }
+      # 注意：jsonlite 对空对象 {} 返回 names=character(0)，对空数组 [] 返回 names=NULL；
+      # 不能用 length==0 放过空数组，否则 spec:[] 会被静默当成 {}。
+      if (!is.null(spec) && !(is.list(spec) && !is.null(names(spec)))) {
+        # 包括：数字/逻辑/数组/解析后不是 JSON 对象的字符串
+        if (is.character(spec) && length(spec) == 1L) return(json_error("spec 必须是 JSON 对象", 400))
         return(json_error("spec 必须是对象或 JSON 字符串", 400))
       }
-      snap <- body$snap %||% NULL
-      geoms <- as.character(unlist(body$geoms %||% character(0), use.names = FALSE))
-      notes <- as.character(unlist(body$notes %||% character(0), use.names = FALSE))
+      r <- opt_str(body$snap, "snap", "")
+      if (!r$ok) return(arg_err(r$msg)); snap <- if (is.null(body$snap)) NULL else r$val
+      r <- str_arr(body$geoms, "geoms")
+      if (!r$ok) return(arg_err(r$msg)); geoms <- r$val
+      r <- str_arr(body$notes, "notes")
+      if (!r$ok) return(arg_err(r$msg)); notes <- r$val
       res <- tryCatch(
         gg_contract_result(title = title, files = files, code = code, spec = spec,
-                           snap = snap, geoms = geoms, notes = notes),
+                           snap = snap, geoms = geoms, notes = notes,
+                           pin_store = state$pin_store),
         error = function(e) e)
       if (inherits(res, "error")) return(json_error(conditionMessage(res), 400))
       issues <- tryCatch(gg_contract_validate(res, strict = FALSE), error = function(e) e)
@@ -812,29 +901,13 @@ ggspec_api_app <- function(state) {
     if (path == "/api/rawrender" && method == "POST") {
       code <- body$code %||% ""
       spec <- body$spec %||% list()
-      pin_id <- as.character(body$pinId %||% "")[1]
-      if (is.na(pin_id)) pin_id <- ""
-      pin_id <- trimws(pin_id)
-      if (nzchar(pin_id)) {
-        # P1-8：代码图按 pinId 使用保存时的数据快照，不能再按当前 spec 覆盖
-        if (!grepl("^P[0-9]+$", pin_id)) return(json_error("pinId 不合法", 400))
-        snap <- .pin_snapshot_load(state$pin_store, pin_id)
-        if (!is.null(snap$df)) {
-          rr <- list(df = snap$df, err = NULL)
-        } else {
-          rr <- tryCatch(list(df = ggspec_resolve_data(spec, state), err = NULL),
-                         error = function(e) list(df = NULL, err = conditionMessage(e)))
-          if (!is.null(rr$err) && nzchar(snap$err %||% "")) {
-            rr$err <- paste0(rr$err, "；", snap$err)
-          }
-        }
-      } else {
-        rr <- tryCatch(list(df = ggspec_resolve_data(spec, state), err = NULL),
-                       error = function(e) list(df = NULL, err = conditionMessage(e)))
-      }
+      pid <- .norm_pin_id(body$pinId %||% "")
+      if (!pid$ok) return(json_error("pinId 不合法", 400))
+      # P1-8：代码图按 pinId 使用保存时的数据快照，不能再按当前 spec 覆盖
+      rr <- .scene_data(state, spec, pid$id)
       # 数据只交给本次渲染（显式 data_df），不写入共享的 state$raw_data：
       # 多标签页各自的原始代码渲染不能互相覆盖数据集（P2-8）。
-      raw_err <- rr$err
+      raw_err <- rr$warning %||% rr$err
       width <- clamp_px(body$width, 800, 16, 10000); height <- clamp_px(body$height, 500, 16, 10000)
       dpi <- clamp_px(body$dpi, 150, 24, 600)
       res <- tryCatch(ggspec_render_rawcode(code, state, width, height, dpi,
@@ -848,6 +921,12 @@ ggspec_api_app <- function(state) {
           msg <- paste0(msg, "\n（当前数据源解析也失败了：", raw_err, "）")
         }
         return(json_response(list(ok = FALSE, error = msg)))
+      }
+      if (nzchar(rr$warning %||% "")) {
+        # 快照损坏/格式非法时 spec 回退仍可出图（兼容旧行为），但必须把
+        # “本次没用上保存的代码图数据”明确带回前端，而不是静默换数据。
+        res$snapshotWarning <- rr$warning
+        res$warnings <- c(as.list(rr$warning), res$warnings %||% list())
       }
       return(json_response(res))
     }
@@ -878,9 +957,21 @@ ggspec_api_app <- function(state) {
       width <- clamp_px(body$width, 1600, 16, 10000); height <- clamp_px(body$height, 1000, 16, 10000)
       dpi <- clamp_px(body$dpi, 300, 24, 600)
       journal <- body$journal %||% NULL
+      code_arg <- as.character(body$code %||% "")
+      pid <- .norm_pin_id(body$pinId %||% "")
+      if (!pid$ok) return(json_error("pinId 不合法", 400))
+      # 已打开的图库代码图：用保存的数据快照打包 figure.R 与图片，不依赖当前 spec
+      snapshot_df <- NULL
+      if (length(code_arg) && nzchar(code_arg[1])) {
+        sc <- .scene_data(state, spec, pid$id)
+        if (nzchar(sc$warning %||% "")) {
+          return(json_error(paste0("代码图数据快照不可用，已拒绝打包：", sc$warning), 400))
+        }
+        if (isTRUE(sc$from_pin)) snapshot_df <- sc$df
+      }
       res <- tryCatch(ggspec_bundle(spec, state$meta, state, width, height, dpi, format,
                                     journal = journal, project_id = body$projectId %||% NULL,
-                                    code = as.character(body$code %||% "")),
+                                    code = code_arg, snapshot_df = snapshot_df),
                       error = function(e) e)
       if (inherits(res, "error")) return(json_error(conditionMessage(res), 400))
       return(json_response(list(ok = TRUE, url = paste0("/api/plotfile/", res$filename),
@@ -890,8 +981,19 @@ ggspec_api_app <- function(state) {
     ## ---- 一键完整脚本（不打包图与数据，只给可独立复跑的 R 脚本） ----
     if (path == "/api/script/export" && method == "POST") {
       spec <- body$spec %||% list()
+      code_arg <- as.character(body$code %||% "")
+      pid <- .norm_pin_id(body$pinId %||% "")
+      if (!pid$ok) return(json_error("pinId 不合法", 400))
+      snapshot_df <- NULL
+      if (length(code_arg) && nzchar(code_arg[1])) {
+        sc <- .scene_data(state, spec, pid$id)
+        if (nzchar(sc$warning %||% "")) {
+          return(json_error(paste0("代码图数据快照不可用，已拒绝导出完整脚本：", sc$warning), 400))
+        }
+        if (isTRUE(sc$from_pin)) snapshot_df <- sc$df
+      }
       res <- tryCatch(ggspec_full_script(spec, state$meta, state,
-                                         code = as.character(body$code %||% "")),
+                                         code = code_arg, snapshot_df = snapshot_df),
                       error = function(e) e)
       if (inherits(res, "error")) return(json_error(conditionMessage(res), 400))
       return(json_response(list(
@@ -908,9 +1010,20 @@ ggspec_api_app <- function(state) {
       width <- clamp_px(body$width, 1600, 16, 10000); height <- clamp_px(body$height, 1000, 16, 10000)
       dpi <- clamp_px(body$dpi, 300, 24, 600)
       journal <- body$journal %||% NULL
+      code_arg <- as.character(body$code %||% "")
+      pid <- .norm_pin_id(body$pinId %||% "")
+      if (!pid$ok) return(json_error("pinId 不合法", 400))
+      data_df <- NULL
+      if (length(code_arg) && nzchar(code_arg[1])) {
+        sc <- .scene_data(state, spec, pid$id)
+        if (nzchar(sc$warning %||% "")) {
+          return(json_error(paste0("代码图数据快照不可用，已拒绝导出检查：", sc$warning), 400))
+        }
+        data_df <- sc$df
+      }
       res <- tryCatch(ggspec_export_check(spec, state$meta, state, width, height, dpi, format,
                                           journal = journal,
-                                          code = as.character(body$code %||% "")),
+                                          code = code_arg, data_df = data_df),
                       error = function(e) e)
       if (inherits(res, "error")) return(json_error(conditionMessage(res), 400))
       return(json_response(res))
@@ -921,9 +1034,20 @@ ggspec_api_app <- function(state) {
       width <- clamp_px(body$width, 1600, 16, 10000); height <- clamp_px(body$height, 1000, 16, 10000)
       dpi <- clamp_px(body$dpi, 300, 24, 600)
       code <- as.character(body$code %||% "")
+      pid <- .norm_pin_id(body$pinId %||% "")
+      if (!pid$ok) return(json_error("pinId 不合法", 400))
+      data_df <- NULL
+      if (length(code) && nzchar(code[1])) {
+        sc <- .scene_data(state, spec, pid$id)
+        if (nzchar(sc$warning %||% "")) {
+          return(json_error(paste0("代码图数据快照不可用，已拒绝导出：", sc$warning), 400))
+        }
+        data_df <- sc$df
+      }
       # 有代码（代码图）就从代码导出，否则按 spec 导出
       res <- tryCatch({
-        if (nzchar(code)) ggspec_export_code(code, spec, state, width, height, dpi, format)
+        if (nzchar(code)) ggspec_export_code(code, spec, state, width, height, dpi, format,
+                                             data_df = data_df)
         else ggspec_export(spec, state$meta, state, width, height, dpi, format)
       }, error = function(e) e)
       if (inherits(res, "error")) {
@@ -1040,12 +1164,14 @@ ggspec_api_app <- function(state) {
     }
     ## ---- 图库（pins）----
     # 代码图缩略图：按保存的代码渲染一张落到 target；失败静默，由调用方检查文件是否生成
-    .pin_render_thumb <- function(code, ro, target) {
+    .pin_render_thumb <- function(code, ro, target, data_df = NULL) {
       ro <- ro %||% list()
+      # 数据必须由调用方显式给出（已保存的快照/刚校验过的 pv$d）：
+      # rawrender 不再写共享 state$raw_data，这里若回落到共享状态会读到空数据或别的标签页的旧数据。
       rr <- tryCatch(ggspec_render_rawcode(
         as.character(code %||% ""), state,
         as.integer(ro$width %||% 900), as.integer(ro$height %||% 560),
-        as.integer(ro$dpi %||% 150), png_dir = state$plot_dir),
+        as.integer(ro$dpi %||% 150), png_dir = state$plot_dir, data_df = data_df),
         error = function(e) NULL)
       if (!is.null(rr) && nzchar(rr$pngUrl %||% "")) {
         file.copy(file.path(state$plot_dir, basename(rr$pngUrl)), target, overwrite = TRUE)
@@ -1131,7 +1257,8 @@ ggspec_api_app <- function(state) {
       }
       # 没有可用预览图时，用代码现场渲染一张作为缩略图
       if (!file.exists(state$pin_store$thumb_path(id))) {
-        .pin_render_thumb(code, body$renderOpts, state$pin_store$thumb_path(id))
+        .pin_render_thumb(code, body$renderOpts, state$pin_store$thumb_path(id),
+                          data_df = if (has_src) pv$d else NULL)
       }
       return(json_response(list(ok = TRUE, id = id, pins = state$pin_store$list())))
     }
@@ -1149,7 +1276,7 @@ ggspec_api_app <- function(state) {
       # 旧条目缺缩略图：按保存的代码补渲染一张
       if (!file.exists(state$pin_store$thumb_path(id))) {
         .pin_render_thumb((it$code %||% list())$text, it$renderOpts,
-                          state$pin_store$thumb_path(id))
+                          state$pin_store$thumb_path(id), data_df = snap$df)
       }
       thumb_ok <- file.exists(state$pin_store$thumb_path(id))
       return(json_response(list(
@@ -1176,7 +1303,7 @@ ggspec_api_app <- function(state) {
         if (identical(as.character(it$type %||% "spec"), "code")) {
           snap <- .pin_snapshot_load(state$pin_store, id)
           if (!is.null(snap$df)) state$raw_data <- snap$df
-          .pin_render_thumb((it$code %||% list())$text, it$renderOpts, full)
+          .pin_render_thumb((it$code %||% list())$text, it$renderOpts, full, data_df = snap$df)
         } else if (nzchar(as.character(it$specJson %||% ""))) {
           sp <- tryCatch(jsonlite::fromJSON(as.character(it$specJson), simplifyVector = FALSE),
                          error = function(e) NULL)
@@ -1234,6 +1361,15 @@ ggspec_api_app <- function(state) {
                          })
         if (!is.null(parse_err)) {
           return(json_error(paste0("请求体解析失败: ", parse_err), 400))
+        }
+        # POST 的 JSON 顶层必须是对象：fromJSON(simplifyVector=FALSE) 下
+        # "hello"/123/true/null 得到非 list，[]/[1,2] 得到无名 list（names=NULL），
+        # 只有 {} 才是 names=character(0) 的空具名 list。放行会在 body$field 处 500
+        # 或把 [] 当空对象。GET 携带的测试/忽略 body 不做此限制。
+        body_is_object <- is.list(body) && !is.null(names(body)) &&
+          !isTRUE(attr(body, "json_array"))
+        if (identical(toupper(req$REQUEST_METHOD %||% "GET"), "POST") && !body_is_object) {
+          return(json_error("请求体必须为 JSON 对象", 400))
         }
         tryCatch(route(req, body),
                  error = function(e) {

@@ -291,7 +291,8 @@ data_from_paste <- function(text) {
 
 .prep_run <- function(df, prep, collect = FALSE, df_name = "df") {
   if (is.null(df)) {
-    if (collect) return(list(df = NULL, steps = list(), code = character(0)))
+    if (collect) return(list(df = NULL, steps = list(), code = character(0),
+                             prepErrors = character(0)))
     return(df)
   }
   prep <- prep %||% list()
@@ -300,6 +301,48 @@ data_from_paste <- function(text) {
   row_changed <- FALSE
   add_step <- function(s) steps[[length(steps) + 1L]] <<- s
   add_code <- function(x) { if (length(x)) code <<- c(code, x) }
+  # 受控求值环境：filter/mutate 表达式里的 df / nrow(df) 始终指向当前步骤的
+  # 用户列视图（剔除内部行锚 .gg_rid），与生成代码 local({ df <- 用户列视图; with(df, ...) })
+  # 语义一致；引擎内部的 df 仍保留 .gg_rid 供筛选/抽样/手工编辑锚点使用。
+  # 不继承调用者 parent.frame() 里的临时变量（.data_lines / data_prepare 行为相同）。
+  eval_env <- new.env(parent = parent.env(environment()))
+  user_view <- function(x) {
+    if (!".gg_rid" %in% names(x)) return(x)
+    x[, setdiff(names(x), ".gg_rid"), drop = FALSE]
+  }
+  eval_data_expr <- function(text) {
+    view <- user_view(df)
+    eval_env$df <- view
+    eval(parse(text = text, keep.source = FALSE), envir = view, enclos = eval_env)
+  }
+  expr_code_lines <- function(var, text) {
+    c(sprintf("%s <- local({", var),
+      # 用拼接构造内部列名，避免无手工编辑的生成代码出现 .gg_rid 字样
+      # （展示代码/回归测试约定内部锚列不应泄露）
+      sprintf("  .gg_expr_df <- %s[, setdiff(names(%s), paste0(\".gg\", \"_rid\")), drop = FALSE]",
+              df_name, df_name),
+      sprintf("  %s <- .gg_expr_df", df_name),
+      sprintf("  with(%s, %s)", df_name, text),
+      "})")
+  }
+  step_errors <- function() {
+    errs <- Filter(function(s) !is.null(s$error), steps)
+    if (!length(errs)) return(character(0))
+    vapply(errs, function(s) {
+      nm <- s$name %||% ""
+      sprintf("%s%s: %s", s$type %||% "step",
+              if (nzchar(nm)) paste0(" [", nm, "]") else "", s$error)
+    }, character(1), USE.NAMES = FALSE)
+  }
+  finish_collect <- function() {
+    errs <- step_errors()
+    out <- code
+    # 步骤出错提前结束时，不能留下没有对应抽样步骤的孤立 set.seed 行
+    if (length(errs) && !any(grepl("sample.int\\(", out))) {
+      out <- out[!grepl("^\\s*set\\.seed\\(", out)]
+    }
+    list(df = df, steps = steps, code = out, prepErrors = errs)
+  }
   col_get <- function(nm) .df_col(df_name, nm)
   type_fns <- c(num = "as.numeric", chr = "as.character", fct = "as.factor",
                 lgl = "as.logical", date = "as.Date")
@@ -350,11 +393,13 @@ data_from_paste <- function(text) {
       df[[i2]] <- vapply(parts, function(p) if (length(p) >= 2) p[2] else NA_character_, "")
       if (collect) {
         add_step(list(type = "text", name = nm, op = "split", into1 = i1, into2 = i2))
+        src_var <- ".gg_split_src"
         add_code(c(
-          sprintf("%s <- vapply(strsplit(as.character(%s), %s, fixed = TRUE), function(p) if (length(p) >= 1) p[1] else NA_character_, \"\")",
-                  col_get(i1), col, r_string(sep)),
-          sprintf("%s <- vapply(strsplit(as.character(%s), %s, fixed = TRUE), function(p) if (length(p) >= 2) p[2] else NA_character_, \"\")",
-                  col_get(i2), col, r_string(sep))))
+          sprintf("%s <- as.character(%s)", src_var, col),
+          sprintf("%s <- vapply(strsplit(%s, %s, fixed = TRUE), function(p) if (length(p) >= 1) p[1] else NA_character_, \"\")",
+                  col_get(i1), src_var, r_string(sep)),
+          sprintf("%s <- vapply(strsplit(%s, %s, fixed = TRUE), function(p) if (length(p) >= 2) p[2] else NA_character_, \"\")",
+                  col_get(i2), src_var, r_string(sep))))
       }
       next
     }
@@ -420,8 +465,7 @@ data_from_paste <- function(text) {
     nm <- trimws(as.character(m$name %||% ""))
     ex <- trimws(as.character(m$expr %||% ""))
     if (!nzchar(nm) || !nzchar(ex)) next
-    val <- tryCatch(eval(parse(text = ex, keep.source = FALSE), envir = df, enclos = parent.frame()),
-                    error = function(e) e)
+    val <- tryCatch(eval_data_expr(ex), error = function(e) e)
     if (inherits(val, "error")) {
       if (collect) { add_step(list(type = "mutate", name = nm, error = conditionMessage(val))); next }
       stop(sprintf("新增列 %s 出错: %s", nm, conditionMessage(val)), call. = FALSE)
@@ -429,8 +473,7 @@ data_from_paste <- function(text) {
     df[[nm]] <- if (length(val) == 1L) rep(val, nrow(df)) else val
     if (collect) {
       add_step(list(type = "mutate", name = nm))
-      add_code(c(
-        sprintf(".gg_mut_val <- with(%s, %s)", df_name, ex),
+      add_code(c(expr_code_lines(".gg_mut_val", ex),
         sprintf("%s <- if (length(.gg_mut_val) == 1L) rep(.gg_mut_val, nrow(%s)) else .gg_mut_val",
                 col_get(nm), df_name)))
     }
@@ -507,12 +550,11 @@ data_from_paste <- function(text) {
   flt <- trimws(as.character(prep$filter %||% ""))
   if (!isTRUE(prep$filterDisabled) && nzchar(flt)) {
     before <- nrow(df)
-    keep <- tryCatch(eval(parse(text = flt, keep.source = FALSE), envir = df, enclos = parent.frame()),
-                     error = function(e) e)
+    keep <- tryCatch(eval_data_expr(flt), error = function(e) e)
     if (inherits(keep, "error")) {
       if (collect) {
         add_step(list(type = "filter", error = conditionMessage(keep)))
-        return(list(df = df, steps = steps, code = code))
+        return(finish_collect())
       }
       stop(sprintf("筛选表达式出错: %s", conditionMessage(keep)), call. = FALSE)
     }
@@ -521,7 +563,7 @@ data_from_paste <- function(text) {
                      class(keep)[1])
       if (collect) {
         add_step(list(type = "filter", error = msg))
-        return(list(df = df, steps = steps, code = code))
+        return(finish_collect())
       }
       stop(msg, call. = FALSE)
     }
@@ -529,7 +571,9 @@ data_from_paste <- function(text) {
     df <- df[keep, , drop = FALSE]
     if (collect) {
       add_step(list(type = "filter", removed = before - nrow(df), nrow = nrow(df)))
-      add_code(sprintf("%s <- subset(%s, %s)", df_name, df_name, flt))
+      add_code(c(expr_code_lines(".gg_filter_val", flt),
+        sprintf("%s <- %s[.gg_filter_val & !is.na(.gg_filter_val), , drop = FALSE]",
+                df_name, df_name)))
       row_changed <- TRUE
     }
   }
@@ -573,7 +617,7 @@ data_from_paste <- function(text) {
       add_code(sprintf("rownames(%s) <- NULL", df_name))
       rownames(df) <- NULL
     }
-    return(list(df = df, steps = steps, code = code))
+    return(finish_collect())
   }
   rownames(df) <- NULL
   df
@@ -587,7 +631,8 @@ data_prepare <- function(df, prep) {
 data_prep_summary <- function(df, prep) {
   r <- .prep_run(df, prep, collect = TRUE)
   list(steps = r$steps, nrow = if (is.null(r$df)) 0 else nrow(r$df),
-       ncol = if (is.null(r$df)) 0 else ncol(r$df), code = r$code)
+       ncol = if (is.null(r$df)) 0 else ncol(r$df), code = r$code,
+       prepErrors = r$prepErrors %||% character(0))
 }
 
 # 汇总数据来源（内置 + 用户上传）

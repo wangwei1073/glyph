@@ -144,8 +144,9 @@ d10 <- data.frame(
 r10 <- .ggspec_stats_test(d10, y = "y", group = "g", method = "t.test.paired")
 chk("配对 t 检验已执行", identical(r10$method, "t.test.paired"))
 chk("配对 p 值有效", is.finite(r10$p))
-ref10 <- stats::t.test(d10$y[1:6], d10$y[7:12], paired = TRUE)
-chk("配对 t 统计量一致", near(r10$statistic, as.numeric(ref10$statistic)))
+ref10 <- stats::t.test(d10$y[7:12], d10$y[1:6], paired = TRUE)
+chk("配对 t 统计量一致（方向为后-前，与 d_z 同号）",
+    near(r10$statistic, as.numeric(ref10$statistic)) && sign(r10$statistic) == sign(r10$estimate))
 
 # 配对差值为常量时应给出明确错误（而不是崩溃）
 d10b <- data.frame(y = c(1, 2, 3, 2, 3, 4), g = factor(rep(c("前", "后"), each = 3)))

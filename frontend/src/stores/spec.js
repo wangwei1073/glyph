@@ -45,14 +45,24 @@ function blankLast() {
     elapsed: 0, ok: false, renderedFromCode: false
   }
 }
-function specHasContent(sp) {
+// 「有未保存的草稿内容」= 有图层，或有拼图槽位。槽位非空即算内容（dirty / saveDraft / draftValid），
+// 即使 combine.active=false（关闭渲染组合图但保留槽位），避免未保存的拼图配置被丢/草稿误清。
+function specHasDraftContent(sp) {
+  if (!sp) return false
+  const cb = sp.combine
+  return !!(Array.isArray(sp.layers) && sp.layers.length) ||
+    !!(cb && Array.isArray(cb.slots) && cb.slots.length)
+}
+// 「画布上有可渲染内容」= 有图层，或正在渲染拼图（composeActive：active 且槽位非空）。
+// hasContent / Canvas 空画布 / backToSpec 用这个口径；仅拼图且 active=false 不算可绘制内容。
+function specHasRenderableContent(sp) {
   if (!sp) return false
   const cb = sp.combine
   return !!(Array.isArray(sp.layers) && sp.layers.length) ||
     !!(cb && cb.active && Array.isArray(cb.slots) && cb.slots.length)
 }
 function draftValid(d) {
-  return !!(d && d.spec && typeof d.spec === 'object' && specHasContent(d.spec))
+  return !!(d && d.spec && typeof d.spec === 'object' && specHasDraftContent(d.spec))
 }
 function sameSource(a, b) {
   const x = a || { type: 'none' }
@@ -145,6 +155,12 @@ export const useSpecStore = defineStore('spec', {
     renderMode: 'spec',
     codeSource: '',
     codePinId: '',
+    // 最后一次「已提交/被接受」的渲染意图。runCode 开始时会先把 renderMode 置为 'code'
+    // 作为临时尝试；只有结果被接受（成功且未被更新请求取代）才更新这里。
+    // 任何失败/过期响应都回滚到这一组值，避免停在「code 模式但 last 仍是 spec 图」的死状态。
+    _committedMode: 'spec',
+    _committedCodeSource: '',
+    _committedCodePinId: '',
     // 历史合并状态：连续编辑同一字段（打字/滑杆/拖色）合计为一步
     _lastEditKey: '',
     _lastEditAt: 0,
@@ -166,29 +182,47 @@ export const useSpecStore = defineStore('spec', {
     hasPlot(state) {
       return !!state.last.pngUrl || !!state.last.png
     },
-    // 「画布上有没有东西可画」= 有图层或有拼图槽位。
+    // 「画布上有没有东西可画」= 有图层，或拼图处于渲染态（composeActive）。
+    // 关闭「渲染组合图」但保留 slots 时不算可绘制内容（空画布引导/返回我的图不可用），
+    // 但该配置仍算草稿内容：dirty / saveDraft / draftValid 用 specHasDraftContent。
     // 注意：不要在这里判断 last.pngUrl/png —— 原始代码模式渲染出的图也会写进 last，
     // 若把它算作「有内容」，空画布就会显示一张空白图、并吞掉首屏引导。
     // 需要「有没有渲染结果」时用 hasPlot。
     hasContent(state) {
-      const cb = state.spec.combine
-      return state.spec.layers.length > 0 ||
-        !!(cb && cb.active && cb.slots && cb.slots.length)
+      return specHasRenderableContent(state.spec)
+    },
+    // 是否有未保存的草稿内容（含未开启渲染的拼图槽位；供草稿/测试显式区分）
+    hasDraftContent(state) {
+      return specHasDraftContent(state.spec)
     },
     composeActive(state) {
       const cb = state.spec.combine
       return !!(cb && cb.active && cb.slots && cb.slots.length)
     },
-    // 显式渲染意图：代码模式（与 last 里最近一次结果无关）
+    // 显式渲染意图：代码模式（与 last 里最近一次结果无关；runCode 在飞时为临时尝试）
     codeMode(state) {
       return state.renderMode === 'code'
+    },
+    // 最后一次「已提交/被接受」的渲染意图快照。保存项目等持久化入口只应读这里，
+    // 不能把 runCode 尚未接受（随后可能失败回滚）的临时代码写进项目文件。
+    committedCodeState(state) {
+      const isCode = state._committedMode === 'code'
+      const codeSource = isCode ? (state._committedCodeSource || '') : ''
+      const codePinId = isCode ? (state._committedCodePinId || '') : ''
+      return {
+        mode: isCode ? 'code' : 'spec',
+        isCode,
+        codeSource,
+        codePinId,
+        renderOpts: { ...state.renderOpts }
+      }
     },
     imgSrc(state) {
       return state.last.pngUrl || (state.last.png ? `data:image/png;base64,${state.last.png}` : null)
     },
-    // 有内容且与「已保存」指纹不同 → 未保存
+    // 有草稿内容（含未开启渲染的拼图槽位）且与「已保存」指纹不同 → 未保存
     dirty(state) {
-      if (!specHasContent(state.spec)) return false
+      if (!specHasDraftContent(state.spec)) return false
       return state.savedHash !== JSON.stringify(state.spec)
     }
   },
@@ -202,6 +236,9 @@ export const useSpecStore = defineStore('spec', {
       this.renderMode = 'spec'
       this.codeSource = ''
       this.codePinId = ''
+      this._committedMode = 'spec'
+      this._committedCodeSource = ''
+      this._committedCodePinId = ''
       this.last = blankLast()
       this._lastEditKey = ''
       this._lastEditAt = 0
@@ -226,8 +263,9 @@ export const useSpecStore = defineStore('spec', {
       this.clearDraft()
     },
     saveDraft() {
-      // 纯拼图（combine 有槽位、没有 layers）同样要自动存草稿；是否有内容统一看 hasContent
-      if (!this.hasContent || !this.dirty) { this.clearDraft(); return false }
+      // 草稿内容口径：纯拼图（有 slots 无 layers）即使暂未开启渲染（active=false）也要存；
+      // 与 hasContent（可渲染内容）分开，否则关闭组合渲染就会清掉槽位草稿。
+      if (!specHasDraftContent(this.spec) || !this.dirty) { this.clearDraft(); return false }
       try {
         localStorage.setItem(DRAFT_KEY, JSON.stringify({
           at: Date.now(), spec: this.spec, renderOpts: this.renderOpts
@@ -320,9 +358,26 @@ export const useSpecStore = defineStore('spec', {
       if (this._editGroup > 0) this._editGroup--
       if (this._editGroup === 0) { this._lastEditKey = ''; this._lastEditAt = 0 }
     },
-    // 作废所有在飞的渲染响应（下一次 renderNow 会重新读取显式意图）
+    // 把一次被接受的渲染结果提交为当前/最后的显式意图
+    _commitIntent(mode, codeSource = '', codePinId = '') {
+      this.renderMode = mode
+      this.codeSource = mode === 'code' ? codeSource : ''
+      this.codePinId = mode === 'code' ? codePinId : ''
+      this._committedMode = mode
+      this._committedCodeSource = mode === 'code' ? codeSource : ''
+      this._committedCodePinId = mode === 'code' ? codePinId : ''
+    },
+    // 丢弃尚未被接受的临时代码尝试，回到最后一次被接受的状态
+    _restoreCommittedIntent() {
+      this.renderMode = this._committedMode || 'spec'
+      this.codeSource = this._committedMode === 'code' ? (this._committedCodeSource || '') : ''
+      this.codePinId = this._committedMode === 'code' ? (this._committedCodePinId || '') : ''
+    },
+    // 作废所有在飞的渲染响应（下一次 renderNow 会重新读取显式意图）。
+    // 若作废时存在未提交的 runCode 尝试，同时回到已提交意图，避免卡在临时 code 模式。
     invalidateRender() {
       this.renderToken++
+      this._restoreCommittedIntent()
     },
     undo() {
       if (!this.history.length) return
@@ -513,16 +568,17 @@ export const useSpecStore = defineStore('spec', {
     setLayerPositionParam(i, name, v) {
       const layer = this.spec.layers[i]
       if (!layer) return
-      if (!layer.position) layer.position = { type: '', params: {} }
-      if (!layer.position.params) layer.position.params = {}
-      const cur = layer.position.params[name]
-      if (v === null || v === undefined) {
-        if (cur === undefined) return
-        this.recordEdit(`layerPositionParam:${i}:${name}`)
+      const empty = v === null || v === undefined
+      // 只读地比较当前值：早退/清空时绝不能先创建空的 position/params 容器
+      const cur = layer.position && layer.position.params ? layer.position.params[name] : undefined
+      if (empty ? cur === undefined : JSON.stringify(cur) === JSON.stringify(v)) return
+      // 先记录修改前快照，再创建缺失容器并写入
+      this.recordEdit(`layerPositionParam:${i}:${name}`)
+      if (empty) {
         delete layer.position.params[name]
       } else {
-        if (JSON.stringify(cur) === JSON.stringify(v)) return
-        this.recordEdit(`layerPositionParam:${i}:${name}`)
+        if (!layer.position) layer.position = { type: '', params: {} }
+        if (!layer.position.params) layer.position.params = {}
         layer.position.params[name] = v
       }
     },
@@ -638,15 +694,19 @@ export const useSpecStore = defineStore('spec', {
     setScaleParam(i, name, v) {
       const sc = this.spec.scales[i]
       if (!sc) return
-      if (!sc.params) sc.params = {}
-      const cur = sc.params[name]
       const empty = v === null || v === undefined
+      // 只读比较（不先创建 params）：清空不存在参数或重复设同值只会在需要时记录 auto 变化
+      const cur = sc.params ? sc.params[name] : undefined
       if (empty ? (cur === undefined && sc.auto === false)
         : (JSON.stringify(cur) === JSON.stringify(v) && sc.auto === false)) return
       this.recordEdit(`scaleParam:${i}:${name}`)
       sc.auto = false
-      if (empty) delete sc.params[name]
-      else sc.params[name] = v
+      if (empty) {
+        if (sc.params) delete sc.params[name]
+      } else {
+        if (!sc.params) sc.params = {}
+        sc.params[name] = v
+      }
     },
 
     // ---- 其他组件 ----
@@ -688,13 +748,17 @@ export const useSpecStore = defineStore('spec', {
     setGuideParam(aes, name, v) {
       const g = this.spec.guides[aes]
       if (!g || typeof g === 'string') return
-      if (!g.params) g.params = {}
-      const cur = g.params[name]
       const empty = v === null || v === undefined
+      // 先只读比较，不在早退/清空时创建空 params
+      const cur = g.params ? g.params[name] : undefined
       if (empty ? cur === undefined : JSON.stringify(cur) === JSON.stringify(v)) return
       this.recordEdit(`guideParam:${aes}:${name}`)
-      if (empty) delete g.params[name]
-      else g.params[name] = v
+      if (empty) {
+        if (g.params) delete g.params[name]
+      } else {
+        if (!g.params) g.params = {}
+        g.params[name] = v
+      }
     },
 
     // ---- 注释（AnnotatePanel）----
@@ -712,13 +776,17 @@ export const useSpecStore = defineStore('spec', {
     setAnnotationParam(i, name, v) {
       const a = this.spec.annotations && this.spec.annotations[i]
       if (!a) return
-      if (!a.params) a.params = {}
-      const cur = a.params[name]
       const empty = v === null || v === undefined
+      // 先只读比较，不在早退/清空时创建空 params
+      const cur = a.params ? a.params[name] : undefined
       if (empty ? cur === undefined : JSON.stringify(cur) === JSON.stringify(v)) return
       this.recordEdit(`annotationParam:${i}:${name}`)
-      if (empty) delete a.params[name]
-      else a.params[name] = v
+      if (empty) {
+        if (a.params) delete a.params[name]
+      } else {
+        if (!a.params) a.params = {}
+        a.params[name] = v
+      }
     },
     setAnnotationGeom(i, geom) {
       const a = this.spec.annotations && this.spec.annotations[i]
@@ -738,26 +806,36 @@ export const useSpecStore = defineStore('spec', {
     setCombineField(section, name, v) {
       const c = this.spec.combine
       if (!c) return
-      let target
-      if (section === 'style') {
-        if (!c.annotation) c.annotation = {}
-        if (!c.annotation.style) {
-          // 没有样式对象时清除一个字段是空操作（不能为读默认样式而写 spec）
-          if (v === null || v === undefined || v === '') return
-          c.annotation.style = {}
-        }
-        target = c.annotation.style
-      } else {
-        if (!c[section]) c[section] = {}
-        target = c[section]
-      }
-      const cur = target[name]
       const empty = v === null || v === undefined || v === ''
+      if (section === 'style') {
+        const ann = c.annotation
+        const style = ann && ann.style
+        // 只读比较：没有样式对象时清除一个字段是空操作，不能先创建 annotation/style 空容器
+        const cur = style ? style[name] : undefined
+        if (empty ? cur === undefined : (!!style && JSON.stringify(cur) === JSON.stringify(v))) return
+        // 先记录修改前快照（此时尚未创建任何空容器）
+        this.recordEdit(`combine:style:${name}`)
+        if (!c.annotation) c.annotation = {}
+        if (!c.annotation.style) c.annotation.style = {}
+        const target = c.annotation.style
+        if (empty) delete target[name]
+        else target[name] = v
+        // 清空后整体移除空样式对象，保持 spec 干净
+        if (Object.keys(target).length === 0) {
+          delete c.annotation.style
+          if (!ann && Object.keys(c.annotation).length === 0) delete c.annotation
+        }
+        return
+      }
+      const existing = c[section]
+      // 只读比较：缺失容器视为空字段；早退不创建容器
+      const cur = existing ? existing[name] : undefined
       if (empty ? cur === undefined : JSON.stringify(cur) === JSON.stringify(v)) return
       this.recordEdit(`combine:${section}:${name}`)
+      if (!c[section]) c[section] = {}
+      const target = c[section]
       if (empty) delete target[name]
       else target[name] = v
-      if (section === 'style' && Object.keys(target).length === 0) delete c.annotation.style
     },
     resetCombineStyle() {
       const c = this.spec.combine
@@ -916,9 +994,7 @@ export const useSpecStore = defineStore('spec', {
       // 显式切回 spec 意图并作废在飞的代码渲染；queued 渲染会按最新意图重跑
       this.renderToken++
       this.renderQueued = false
-      this.renderMode = 'spec'
-      this.codeSource = ''
-      this.codePinId = ''
+      this._commitIntent('spec')
       if (this.last) this.last = { ...this.last, renderedFromCode: false }
       this.renderNow()
       return true
@@ -930,11 +1006,11 @@ export const useSpecStore = defineStore('spec', {
     // 的数据快照（codePinId 交给 /api/rawrender 的 pinId，避免用当前所选数据画错）。
     loadCodePin(pin) {
       const code = String((pin && pin.code) || '')
+      const pinId = String((pin && pin.id) || '')
       this.renderToken++
       this.renderQueued = false
-      this.renderMode = 'code'
-      this.codeSource = code
-      this.codePinId = String((pin && pin.id) || '')
+      // 打开代码图即接受该条目的代码/快照作用域：提交为已接受意图
+      this._commitIntent('code', code, pinId)
       this.sourcePinId = ''
       this.sourcePinLabel = ''
       this.last = {
@@ -966,14 +1042,14 @@ export const useSpecStore = defineStore('spec', {
       }
       return changedSource || changed
     },
-    // 运行原始代码：立即把渲染意图设为「代码 +（可选）图库数据快照」，作废旧的在飞响应，
-    // 再调用 rawRender。成功写 last；失败恢复原渲染意图（last 里仍是上一张成功图）。
+    // 运行原始代码：先把渲染意图设为「代码 +（可选）图库数据快照」的临时尝试，作废旧的在飞响应，
+    // 再调用 rawRender。仅当结果仍是最新请求且成功时，才把 last 与该意图提交为「已接受」；
+    // 失败或被更新请求取代时回到最后一次被接受的意图（不依赖调用瞬间可能只是别人临时尝试的 prev）。
     async runCode(code, { pinId } = {}) {
       const src = String(code == null ? '' : code)
-      const prev = { mode: this.renderMode, codeSource: this.codeSource, codePinId: this.codePinId }
-      const pin = (pinId !== undefined && pinId !== null)
-        ? String(pinId)
-        : (this.renderMode === 'code' ? this.codePinId : '')
+      // 从已提交状态里取图库快照作用域：只有当前展示的是已接受的代码图才沿用 pinId
+      const committedPin = this._committedMode === 'code' ? (this._committedCodePinId || '') : ''
+      const pin = (pinId !== undefined && pinId !== null) ? String(pinId) : committedPin
       this.renderMode = 'code'
       this.codeSource = src
       this.codePinId = pin
@@ -981,30 +1057,35 @@ export const useSpecStore = defineStore('spec', {
       this.renderQueued = false
       try {
         const res = await rawRender(src, this.spec, this.renderOpts, pin)
-        if (token !== this.renderToken) return res
+        // 过期响应（更新的 runCode / renderNow / loadCodePin / undo / reset…）绝不改写任何状态。
+        // 返回可区分结果：调用方（AdvancedPanel）据此静默忽略，不按 res.ok 弹相反 toast。
+        if (token !== this.renderToken) {
+          return { ...(res && typeof res === 'object' ? res : {}), ok: !!(res && res.ok),
+                   superseded: true, accepted: false }
+        }
         if (res && res.ok) {
           this.last = {
             ok: true, pngUrl: res.pngUrl || null, png: res.png || null, code: src,
             warnings: res.warnings || [], messages: res.messages || [], error: null,
             elapsed: res.elapsedMs || 0, renderedFromCode: true
           }
-        } else {
-          this.renderMode = prev.mode
-          this.codeSource = prev.codeSource
-          this.codePinId = prev.codePinId
-          this.last = {
-            ...this.last, ok: false, error: (res && res.error) || '渲染失败',
-            warnings: (res && res.warnings) || []
-          }
+          this._commitIntent('code', src, pin)
+          return { ...res, accepted: true, superseded: false }
         }
-        return res
+        // 回到最后一次被接受的意图；last 保留上一张成功图并附带错误信息
+        this._restoreCommittedIntent()
+        this.last = {
+          ...this.last, ok: false, error: (res && res.error) || '渲染失败',
+          warnings: (res && res.warnings) || []
+        }
+        return { ...(res && typeof res === 'object' ? res : {}), ok: false, accepted: false, superseded: false }
       } catch (e) {
-        if (token === this.renderToken) {
-          this.renderMode = prev.mode
-          this.codeSource = prev.codeSource
-          this.codePinId = prev.codePinId
-          this.last = { ...this.last, ok: false, error: e.message }
+        // 已被更新渲染取代的请求：迟到异常同样不写 last、不向调用方抛错（静默过期）
+        if (token !== this.renderToken) {
+          return { ok: false, error: e && e.message, superseded: true, accepted: false }
         }
+        this._restoreCommittedIntent()
+        this.last = { ...this.last, ok: false, error: e.message }
         throw e
       }
     },
@@ -1033,7 +1114,9 @@ export const useSpecStore = defineStore('spec', {
           : await renderPlot(this.spec, this.renderOpts)
         if (token !== this.renderToken) return
         if (res.ok) {
-          // 代码模式：代码来自 codeSource；spec 模式：用后端回传的生成代码
+          // 代码模式：代码来自 codeSource；spec 模式：用后端回传的生成代码。
+          // 只有被接受的结果才提交为意图（runCode 的临时尝试可能正是这里正在渲染的内容）。
+          this._commitIntent(asCode ? 'code' : 'spec', code, pinId)
           this.last = asCode
             ? {
                 ok: true, pngUrl: res.pngUrl || null, png: res.png || null, code,
@@ -1047,11 +1130,14 @@ export const useSpecStore = defineStore('spec', {
                 elapsed: res.elapsedMs || 0, renderedFromCode: false
               }
         } else {
+          // 失败：回到最后一次被接受的意图（可能是 spec，也可能是之前打开的代码图）
+          this._restoreCommittedIntent()
           this.last = { ...this.last, ok: false, error: res.error, warnings: res.warnings || [] }
           if (!asCode && res.code) this.last.code = res.code
         }
       } catch (e) {
         if (token !== this.renderToken) return
+        this._restoreCommittedIntent()
         this.last = { ...this.last, ok: false, error: e.message }
       } finally {
         this.rendering = false

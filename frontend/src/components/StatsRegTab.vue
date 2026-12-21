@@ -5,6 +5,7 @@ import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { regColumns, regFit } from '../api'
 import { copyText, num, pval, stars } from '../statsShared'
+import { createRequestGate } from '../statsRequest'
 
 const props = defineProps({
   active: { type: Boolean, default: false },
@@ -39,10 +40,16 @@ const regYOptions = computed(() => {
 const canReg = computed(() => props.hasSource && !!regY.value &&
   (regMethod.value === 'corr' ? regXs.value.length >= 1 : regXs.value.length >= 1))
 
-let regSeq = 0
+// 实际拟合请求的门卫（序号 + 输入指纹）：source/prep/模型/因变量/自变量任一变化都使在飞响应过期
+const regRunKey = computed(() => JSON.stringify([
+  props.source, props.prep, regMethod.value, regY.value, regXs.value
+]))
+const regGate = createRequestGate(() => regRunKey.value)
+// 列选项探测独立序号/门卫（与 runReg 的拟合计门卫分开；输入=source/prep）
+const regColsGate = createRequestGate(() => JSON.stringify([props.source, props.prep]))
 async function loadRegColumns() {
   if (!props.hasSource) {
-    regSeq++
+    regColsGate.cancel()
     regCols.value = { numeric: [], categorical: [], binary: [], count: [] }
     regY.value = ''
     regXs.value = []
@@ -50,11 +57,11 @@ async function loadRegColumns() {
     tabError.value = ''
     return
   }
-  const token = ++regSeq
+  const ticket = regColsGate.begin()
   tabError.value = ''
   try {
     const r = await regColumns(props.source, props.prep)
-    if (token !== regSeq) return
+    if (!regColsGate.isCurrent(ticket)) return
     regCols.value = { numeric: r.numeric || [], categorical: r.categorical || [],
                       binary: r.binary || [], count: r.count || [] }
     // 清理失效选择
@@ -62,7 +69,7 @@ async function loadRegColumns() {
     if (regY.value && !regYOptions.value.includes(regY.value)) regY.value = ''
     if (!regY.value && regYOptions.value.length) regY.value = regYOptions.value[0]
   } catch (e) {
-    if (token !== regSeq) return
+    if (!regColsGate.isCurrent(ticket)) return
     tabError.value = e.message
   }
 }
@@ -83,20 +90,32 @@ watch(regMethod, () => {
   result.value = null
 })
 
+// 输入变化：作废在飞拟合（旧响应不得再写 result/tabError/loading），并清掉不再对应当前选择的旧结果
+watch(regRunKey, () => {
+  regGate.cancel()
+  regRunning.value = false
+  regCodeOpen.value = false
+  result.value = null
+  tabError.value = ''
+})
+
 async function runReg() {
   if (!canReg.value) { ElMessage.warning('请选择因变量与至少一个自变量'); return }
+  const ticket = regGate.begin()
+  const opts = { y: regY.value, xs: regXs.value.slice(), method: regMethod.value }
   regRunning.value = true
   tabError.value = ''
   try {
-    result.value = await regFit(props.source, props.prep, {
-      y: regY.value, xs: regXs.value, method: regMethod.value
-    })
+    const res = await regFit(props.source, props.prep, opts)
+    if (!regGate.isCurrent(ticket)) return
+    result.value = res
     regCodeOpen.value = false
   } catch (e) {
+    if (!regGate.isCurrent(ticket)) return
     tabError.value = e.message
     result.value = null
   } finally {
-    regRunning.value = false
+    if (regGate.isLatest(ticket)) regRunning.value = false
   }
 }
 </script>

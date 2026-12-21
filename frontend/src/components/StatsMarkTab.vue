@@ -7,6 +7,7 @@ import { useSpecStore } from '../stores/spec'
 import { useUiStore } from '../stores/ui'
 import { sigPlan } from '../api'
 import { num, stars } from '../statsShared'
+import { plannedYPositions, yPositionsChanged } from '../sigLayout'
 
 const props = defineProps({
   active: { type: Boolean, default: false },   // 本页签是否处于打开状态
@@ -154,13 +155,18 @@ function autoAll() {
 function resetY() {
   const start = sigPlan_.value?.yStart ?? 0
   const step = sigPlan_.value?.yStep ?? 1
+  const marks = spec.spec.sigMarks || []
+  const nextY = plannedYPositions(marks, start, step)
+  // 先整体比较：位置都没变时既不开启历史组也不推重复快照（否则 Ctrl+Z 会先空退一步）
+  if (!yPositionsChanged(marks, nextY)) return false
   spec.beginHistoryGroup()
   try {
-    ;(spec.spec.sigMarks || []).forEach((m, i) => spec.setSigMark(i, { yPos: Number((start + step * i).toFixed(3)) }))
+    marks.forEach((m, i) => spec.setSigMark(i, { yPos: nextY[i] }))
   } finally {
     spec.endHistoryGroup()
   }
   spec.renderNow()
+  return true
 }
 </script>
 <template>

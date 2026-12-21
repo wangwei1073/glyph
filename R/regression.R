@@ -43,6 +43,33 @@
   all(x >= 0) && all(abs(x - round(x)) < 1e-9) && length(unique(x)) > 2
 }
 
+# 生成代码/公式中的列名：语法名沿用惯用的 df$col 与裸公式项；
+# R 公式特殊名 "."（展开全部列）、"..."、"..1" 等一律用 df[["..."]] 表达式项，
+# 不能用裸名或反引号；其余非语法名（空格、连字符、保留字）用 df[["..."]] 与反引号。
+.reg_is_formula_special <- function(nm) {
+  nm <- as.character(nm)[1]
+  !is.na(nm) && nzchar(nm) &&
+    (grepl("^\\.+$", nm) || grepl("^\\.\\.[0-9]+$", nm))
+}
+
+.reg_is_syntactic_name <- function(nm) {
+  nm <- as.character(nm)[1]
+  !is.na(nm) && nzchar(nm) && !.reg_is_formula_special(nm) &&
+    identical(make.names(nm, unique = FALSE), nm) &&
+    !grepl("^\\.\\.[0-9]", nm)
+}
+
+.reg_df_col <- function(nm, df_name = "df") {
+  nm <- as.character(nm)[1]
+  if (.reg_is_syntactic_name(nm)) paste0(df_name, "$", nm) else .df_col(df_name, nm)
+}
+
+.reg_formula_term <- function(nm, df_name = "df") {
+  nm <- as.character(nm)[1]
+  if (.reg_is_formula_special(nm)) return(.df_col(df_name, nm))
+  if (.reg_is_syntactic_name(nm)) nm else r_backtick(nm)
+}
+
 ## ---- 系数表整理 -------------------------------------------------------------
 # 从 summary(lm/glm) 抽出系数矩阵，统一为 data.frame
 .stats_coef_table <- function(fit) {
@@ -128,7 +155,12 @@
         others <- setdiff(num_xs, v)
         if (!length(others)) return(NA_real_)
         tryCatch({
-          f <- stats::as.formula(sprintf("%s ~ %s", v, paste(others, collapse = " + ")))
+          diag_env <- new.env(parent = environment())
+          diag_env$df <- d
+          f <- stats::as.formula(
+            sprintf("%s ~ %s", .reg_formula_term(v),
+                    paste(vapply(others, .reg_formula_term, character(1)), collapse = " + ")),
+            env = diag_env)
           r2 <- summary(stats::lm(f, data = d))$r.squared
           if (!is.finite(r2) || r2 >= 1) Inf else 1 / (1 - r2)
         }, error = function(e) NA_real_)
@@ -280,7 +312,13 @@
   d2 <- d2[keep, , drop = FALSE]
   if (nrow(d2) < 3) stop("有效样本不足（< 3 行）")
 
-  fml <- stats::as.formula(paste(y, "~", paste(xs, collapse = " + ")))
+  # 特殊列名公式项以 df[["."]] 表达式出现；给公式环境一个 df 绑定，与生成代码
+  # （df 为数据框变量）语义一致，普通列名不依赖该绑定。
+  fit_env <- new.env(parent = environment())
+  fit_env$df <- d2
+  fml <- stats::as.formula(paste(.reg_formula_term(y), "~",
+                                 paste(vapply(xs, .reg_formula_term, character(1)), collapse = " + ")),
+                           env = fit_env)
   fit <- tryCatch({
     if (identical(method, "lm")) {
       stats::lm(fml, data = d2)
@@ -340,32 +378,33 @@
     for (v in factor_vars) {
       lev <- factor_levels[[v]]
       if (!is.null(lev) && length(lev)) {
-        lines <- c(lines, sprintf("df$%s <- factor(df$%s, levels = c(%s))",
-                                  v, v, level_literal(lev)))
+        lines <- c(lines, sprintf("%s <- factor(%s, levels = c(%s))",
+                                  .reg_df_col(v), .reg_df_col(v), level_literal(lev)))
       } else {
-        lines <- c(lines, sprintf("df$%s <- factor(df$%s)", v, v))
+        lines <- c(lines, sprintf("%s <- factor(%s)", .reg_df_col(v), .reg_df_col(v)))
       }
     }
   }
   if (identical(method, "logistic") && !is.null(outcome_levels) && length(outcome_levels)) {
     lines <- c(lines, "# 二分类结局保留水平顺序（第二水平为事件）",
-               sprintf("df$%s <- factor(df$%s, levels = c(%s))",
-                       y, y, level_literal(outcome_levels)))
+               sprintf("%s <- factor(%s, levels = c(%s))",
+                       .reg_df_col(y), .reg_df_col(y), level_literal(outcome_levels)))
   }
-  rhs <- paste(xs, collapse = " + ")
+  rhs <- paste(vapply(xs, .reg_formula_term, character(1)), collapse = " + ")
+  lhs <- .reg_formula_term(y)
   if (identical(method, "lm")) {
     lines <- c(lines, "# 线性回归",
-               sprintf("fit <- lm(%s ~ %s, data = df)", y, rhs),
+               sprintf("fit <- lm(%s ~ %s, data = df)", lhs, rhs),
                "summary(fit)",
                "confint(fit)")
   } else if (identical(method, "logistic")) {
     lines <- c(lines, "# 逻辑回归",
-               sprintf("fit <- glm(%s ~ %s, data = df, family = binomial())", y, rhs),
+               sprintf("fit <- glm(%s ~ %s, data = df, family = binomial())", lhs, rhs),
                "summary(fit)",
                "exp(cbind(OR = coef(fit), confint(fit)))")
   } else {
     lines <- c(lines, "# 泊松回归",
-               sprintf("fit <- glm(%s ~ %s, data = df, family = poisson())", y, rhs),
+               sprintf("fit <- glm(%s ~ %s, data = df, family = poisson())", lhs, rhs),
                "summary(fit)",
                "exp(cbind(RR = coef(fit), confint(fit)))")
   }

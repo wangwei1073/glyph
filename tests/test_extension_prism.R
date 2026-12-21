@@ -1,6 +1,7 @@
 # ggplotGUI 扩展测试：ggprism 集成（主题 / 标度 / guide / 注释）
 # 运行: Rscript tests/test_extension_prism.R （项目根目录）
-# 未安装 ggprism 时应静默跳过（只断言注册表里没有 prism 条目）。
+# 未安装 ggprism 时打印 [SKIP] 并跳过集成断言（只断言注册表里没有 prism 条目）；
+# [SKIP] 标记让 run_tests.R / GLYPH_TESTS_FAIL_ON_SKIP 能把缺包跳过判为未完整验证。
 
 if (.Platform$OS.type == "windows") {
   ok <- tryCatch(nzchar(Sys.setlocale("LC_CTYPE", ".UTF-8")), error = function(e) FALSE)
@@ -27,7 +28,7 @@ if (!has_pkg) {
   stopifnot("未装 ggprism 时不应有 prism 条目" =
               length(scales) == 0 && length(themes) == 0 &&
               length(guides) == 0 && length(anns) == 0)
-  cat("ggprism 未安装：跳过集成断言（降级路径正常）\n")
+  cat("[SKIP] ggprism 未安装：跳过集成断言（降级路径正常）\n")
   quit(status = 0)
 }
 

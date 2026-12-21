@@ -415,7 +415,7 @@ function stopResize() {
           v-model:t1-add-p="t1AddP" v-model:t1-overall="t1Overall" v-model:t1-digits="t1Digits"
           v-model:result="t1Result"
           :active="tab === 'table1'" :source="source" :prep="prep"
-          :has-source="hasSource" :err="error" />
+          :columns="data.columns" :has-source="hasSource" :err="error" />
       </template>
     </div>
   </div>

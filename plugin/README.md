@@ -171,8 +171,14 @@ DSH 本身继续运行。右栏页签连接失败时会提示插件目录可能�
 
 另外，宿主以 `--heartbeat --heartbeat-timeout 120` 启动 Glyph 并每 10 秒 ping 一次 `/api/heartbeat`：
 DSH 退出后心跳停止，Glyph 超过 120 秒没收到心跳会自行退出，不留孤儿 R 进程；停止时用 `taskkill /T /F`
-整树杀进程（R 会派生渲染/装包子进程，普通 kill 杀不干净）。插件卸载/清理时控制服务也会关闭并释放端口；
+整树杀进程（R 会派生渲染/装包子进程，普通 kill 杀不干净）。启动/停止用 epoch 队列串行化：
+`stop()` 递增 epoch 并作废在飞的启动，即使 `/api/meta` 已返回、start 尚未恢复也不会复活心跳；
+`stop()` 后立刻再次 `start()` 会等旧启动收尾，再用新子进程真正启动（不会静默丢弃重启）。
+插件卸载/清理时控制服务也会关闭并释放端口；
 `node tools/test_host.mjs` 可验证控制服务关闭、fail closed 与鉴权/Content-Type 负向用例。
+该测试会在临时 `HOME`/`USERPROFILE` 下隔离子进程运行，不会改动本机 `~/.dsh` 的配置、token
+或工作区记录；`plugin/lib/client.js` 仅在测试期间生成并在结束/信号/超时/watchdog 时恢复，
+临时数据目录也会在强制退出前清理。
 
 ---
 

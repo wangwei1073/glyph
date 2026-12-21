@@ -1,10 +1,10 @@
 <script setup>
 // 导入数据弹层 v2：顶部标签（文件 / SQLite / 远程数据库 / 剪贴板），无步骤条
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   importUpload, importPreview, importCommit,
-  sqliteTables, sqlitePreview, sqliteCommit,
+  sqliteTables, sqlitePreview, sqliteCommit, cancelImport,
   MAX_UPLOAD_BYTES
 } from '../api'
 import { typeClass } from '../columnTypes'
@@ -57,9 +57,20 @@ const fileStatRows = computed(() => {
 const fileImportCount = computed(() => filePreview.value?.totalRows ?? null)
 
 let fileTimer = null
+// 程序化重置（换文件/关闭清理清空 fileColTypes）期间暂停预览防抖，
+// 否则清空对象触发 deep watch 会在关窗/已主动 loadFilePreview 后又多发一次无意义预览。
+let suppressFileDebounce = false
+function clearFileDebounce() {
+  if (fileTimer) { clearTimeout(fileTimer); fileTimer = null }
+}
 function debouncePreview() {
-  if (fileTimer) clearTimeout(fileTimer)
-  fileTimer = setTimeout(() => { if (activeTab.value === 'file') loadFilePreview() }, 400)
+  clearFileDebounce()
+  if (suppressFileDebounce || !props.modelValue) return
+  fileTimer = setTimeout(() => {
+    fileTimer = null
+    if (suppressFileDebounce || !props.modelValue || activeTab.value !== 'file') return
+    loadFilePreview()
+  }, 400)
 }
 watch([fileOpts, fileColTypes], debouncePreview, { deep: true })
 
@@ -80,6 +91,7 @@ function toBase64(file) {
   })
 }
 
+let filePickSeq = 0
 async function onFilePicked(e) {
   const f = e.target.files?.[0]
   e.target.value = ''
@@ -89,34 +101,57 @@ async function onFilePicked(e) {
   if (f.size > MAX_UPLOAD_BYTES) {
     return ElMessage.error(`文件超过 ${MAX_UPLOAD_BYTES / 1048576} MB（后端请求体上限），请先拆分`)
   }
+  const seq = ++filePickSeq
   fileLoading.value = true
   try {
-    const res = await importUpload(f.name, extOf(f.name), await toBase64(f))
-    fileSession.value = res.session
-    fileName.value = f.name
-    fileLabel.value = baseName(f.name)
-    filePreview.value = null
-    fileColTypes.value = {}
-    filePvTab.value = 'preview'
+    // 先读 base64（可能较慢）；期间换了文件/关闭弹窗就不再发起上传
+    const b64 = await toBase64(f)
+    if (seq !== filePickSeq) return
+    const res = await importUpload(f.name, extOf(f.name), b64)
+    // 上传期间换了文件/关闭弹窗：不写入旧结果，并取消刚创建的后端会话
+    if (seq !== filePickSeq) { cancelToken(res.session && res.session.token); return }
+    // 更换文件：旧会话作废（提交/过期后的取消失败忽略）
+    const oldTok = fileSession.value && fileSession.value.token
+    if (oldTok && oldTok !== res.session?.token) cancelToken(oldTok)
+    clearFileDebounce()               // 丢弃之前选项输入留下的待触发预览
+    suppressFileDebounce = true       // 重置 fileColTypes/字段不重新挂起防抖
+    try {
+      fileSession.value = res.session
+      fileName.value = f.name
+      fileLabel.value = baseName(f.name)
+      filePreview.value = null
+      fileColTypes.value = {}
+      filePvTab.value = 'preview'
+    } finally {
+      nextTick(() => { suppressFileDebounce = false })
+    }
+    // 只显式加载这一次预览（不再被 watch 额外 debounce 出第二次请求）
     await loadFilePreview()
   } catch (e) {
+    if (seq !== filePickSeq) return
     ElMessage.error('读取文件失败：' + e.message)
   } finally {
-    fileLoading.value = false
+    if (seq === filePickSeq) fileLoading.value = false
   }
 }
 
+function sameSession(session, token) {
+  return !!(session && token && session.token === token)
+}
 async function loadFilePreview() {
   if (!fileSession.value) return
+  const tok = fileSession.value.token
   fileLoading.value = true
   try {
-    const res = await importPreview(fileSession.value.token,
-      { ...fileOpts.value, colTypes: fileColTypes.value }, 50)
+    const res = await importPreview(tok, { ...fileOpts.value, colTypes: fileColTypes.value }, 50)
+    // 等待期间换文件/关闭弹窗（会话已取消）→ 过期预览不写回
+    if (!sameSession(fileSession.value, tok)) return
     filePreview.value = res.preview
   } catch (e) {
+    if (!sameSession(fileSession.value, tok)) return
     ElMessage.error('预览失败：' + e.message)
   } finally {
-    fileLoading.value = false
+    if (sameSession(fileSession.value, tok)) fileLoading.value = false
   }
 }
 
@@ -143,31 +178,44 @@ function toSize(n) {
   return n >= 1024 * 1024 ? (n / 1024 / 1024).toFixed(1) + ' MB' : (n / 1024).toFixed(1) + ' KB'
 }
 
+let dbPickSeq = 0
 async function onDbPicked(e) {
   const f = e.target.files?.[0]
   e.target.value = ''
   if (!f) return
   if (!/\.(db|sqlite|sqlite3)$/i.test(f.name)) return ElMessage.warning('请选择 .db / .sqlite 文件')
+  const seq = ++dbPickSeq
   dbLoading.value = true
   try {
-    const res = await importUpload(f.name, extOf(f.name), await toBase64(f))
+    // 先读 base64；期间换了数据库文件/关闭弹窗就不再发起上传
+    const b64 = await toBase64(f)
+    if (seq !== dbPickSeq) return
+    const res = await importUpload(f.name, extOf(f.name), b64)
+    // 上传期间换了数据库文件/关闭弹窗：丢弃并取消刚创建的会话
+    if (seq !== dbPickSeq) { cancelToken(res.session && res.session.token); return }
+    // 更换数据库文件：旧会话作废
+    const oldTok = dbSession.value && dbSession.value.token
+    if (oldTok && oldTok !== res.session?.token) cancelToken(oldTok)
     dbSession.value = res.session
     dbFileName.value = f.name
     dbSize.value = f.size
     dbPreview.value = null
     await loadDbTables()
   } catch (e) {
+    if (seq !== dbPickSeq) return
     ElMessage.error('打开数据库失败：' + e.message)
   } finally {
-    dbLoading.value = false
+    if (seq === dbPickSeq) dbLoading.value = false
   }
 }
 
 async function loadDbTables() {
   if (!dbSession.value) return
+  const tok = dbSession.value.token
   dbLoading.value = true
   try {
-    const res = await sqliteTables(dbSession.value.token)
+    const res = await sqliteTables(tok)
+    if (!sameSession(dbSession.value, tok)) return
     dbTables.value = res.tables || []
     if (dbTables.value.length) {
       dbTable.value = dbTables.value[0].name
@@ -175,23 +223,27 @@ async function loadDbTables() {
       await loadDbPreview()
     }
   } catch (e) {
+    if (!sameSession(dbSession.value, tok)) return
     ElMessage.error('读取表失败：' + e.message)
   } finally {
-    dbLoading.value = false
+    if (sameSession(dbSession.value, tok)) dbLoading.value = false
   }
 }
 
 async function loadDbPreview() {
   if (!dbSession.value || !dbTable.value) return
+  const tok = dbSession.value.token
   dbLoading.value = true
   try {
-    const res = await sqlitePreview(dbSession.value.token, dbTable.value, 100)
+    const res = await sqlitePreview(tok, dbTable.value, 100)
+    if (!sameSession(dbSession.value, tok)) return
     dbPreview.value = res.preview
     dbLabel.value = dbTable.value
   } catch (e) {
+    if (!sameSession(dbSession.value, tok)) return
     ElMessage.error('预览表失败：' + e.message)
   } finally {
-    dbLoading.value = false
+    if (sameSession(dbSession.value, tok)) dbLoading.value = false
   }
 }
 
@@ -203,26 +255,91 @@ const clipLabel = ref('')
 const clipLoading = ref(false)
 const clipRows = computed(() => clipPreview.value?.rows || [])
 
+let clipPickSeq = 0
 async function previewClip() {
   if (!clipText.value.trim()) return ElMessage.warning('粘贴内容为空')
+  const seq = ++clipPickSeq
+  const textSnap = clipText.value
   clipLoading.value = true
+  let tok = ''
   try {
-    const raw = new TextEncoder().encode(clipText.value)
+    const raw = new TextEncoder().encode(textSnap)
     let bin = ''
     raw.forEach(b => { bin += String.fromCharCode(b) })
     const b64 = btoa(bin)
     const up = await importUpload('paste.csv', 'csv', b64)
+    // 上传期间文本已改/弹窗已关：不写入旧结果，并取消刚创建的后端会话
+    if (seq !== clipPickSeq || clipText.value !== textSnap) { cancelToken(up.session && up.session.token); return }
+    // 重新解析剪贴板：旧会话作废；新会话拿到后先清旧预览，避免失败时仍指向旧数据
+    const oldTok = clipSession.value && clipSession.value.token
+    if (oldTok && oldTok !== up.session?.token) cancelToken(oldTok)
     clipSession.value = up.session
-    const res = await importPreview(up.session.token, { delim: 'auto', encoding: 'UTF-8', header: true }, 50)
+    clipPreview.value = null
+    tok = up.session.token
+    const res = await importPreview(tok, { delim: 'auto', encoding: 'UTF-8', header: true }, 50)
+    if (seq !== clipPickSeq || clipText.value !== textSnap || !sameSession(clipSession.value, tok)) return
     clipPreview.value = res.preview
     clipLabel.value = clipLabel.value || '粘贴数据'
   } catch (e) {
+    if (seq !== clipPickSeq || clipText.value !== textSnap) return
+    if (tok && !sameSession(clipSession.value, tok)) return
     ElMessage.error('解析失败：' + e.message)
   } finally {
-    clipLoading.value = false
+    if (seq === clipPickSeq && (!tok || sameSession(clipSession.value, tok))) clipLoading.value = false
   }
 }
-watch(clipText, () => { clipPreview.value = null })
+watch(clipText, () => {
+  clipPickSeq++
+  clipPreview.value = null
+  // 文本已改，旧预览/旧临时会话都不再可能被提交：尽力取消
+  if (clipSession.value && clipSession.value.token) cancelToken(clipSession.value.token)
+  clipSession.value = null
+  clipLoading.value = false
+})
+
+// ---- 导入临时会话清理：关闭/取消/卸载时尽力调用后端 /api/import/cancel（失败静默） ----
+function cancelToken(token) {
+  if (!token) return
+  try {
+    const p = cancelImport(token)
+    if (p && typeof p.catch === 'function') p.catch(() => {})
+  } catch { /* 忽略：会话可能已提交/过期 */ }
+}
+function cleanupImportSessions() {
+  clearFileDebounce()
+  // 清空 fileColTypes 等字段期间暂停 watch 防抖；nextTick 待本次 watcher flush 结束后恢复
+  suppressFileDebounce = true
+  // 作废仍在进行的上传/解析（迟到响应会自行取消其刚创建的后端会话，不再回填状态）
+  filePickSeq++
+  dbPickSeq++
+  clipPickSeq++
+  for (const r of [fileSession, dbSession, clipSession]) {
+    const tok = r.value && r.value.token
+    if (tok) cancelToken(tok)
+    r.value = null
+  }
+  // 会话已取消：清掉依赖它的预览/文件名，重开弹窗不会显示可提交的旧预览
+  fileName.value = ''
+  fileLabel.value = ''
+  filePreview.value = null
+  fileColTypes.value = {}
+  dbFileName.value = ''
+  dbSize.value = 0
+  dbTables.value = []
+  dbTable.value = ''
+  dbLabel.value = ''
+  dbPreview.value = null
+  clipLabel.value = ''
+  clipPreview.value = null
+  // 取消在飞预览/表探测的 loading，避免旧响应被丢弃后转圈不消失
+  fileLoading.value = false
+  dbLoading.value = false
+  clipLoading.value = false
+  nextTick(() => { suppressFileDebounce = false })
+}
+// 弹窗关闭（取消按钮 / 右上角 X / Esc / 导入成功后自动关闭）统一清理；提交成功的会话已在 doImport 里摘除
+watch(() => props.modelValue, (v) => { if (!v) cleanupImportSessions() })
+onBeforeUnmount(cleanupImportSessions)
 
 // ---------------- 按钮状态 ----------------
 const busy = computed(() =>
@@ -281,9 +398,11 @@ async function doImport() {
     if (activeTab.value === 'file') {
       const res = await importCommit(fileSession.value.token,
         { ...fileOpts.value, colTypes: fileColTypes.value }, fileLabel.value)
+      fileSession.value = null       // 已提交的会话不再取消
       emit('imported', res.source)
     } else if (activeTab.value === 'sqlite') {
       const res = await sqliteCommit(dbSession.value.token, dbTable.value, dbLabel.value)
+      dbSession.value = null
       emit('imported', res.source)
     } else if (activeTab.value === 'remote') {
       const src = await db.importData()
@@ -291,6 +410,7 @@ async function doImport() {
       emit('imported', src)
     } else {
       const res = await importCommit(clipSession.value.token, {}, clipLabel.value)
+      clipSession.value = null
       emit('imported', res.source)
     }
     visible.value = false

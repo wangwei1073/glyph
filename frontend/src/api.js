@@ -63,6 +63,9 @@ export const sqlitePreview = (token, table, limit = 100) =>
   post('/api/import/sqlite/preview', { token, table, limit }, T_HEAVY)
 export const sqliteCommit = (token, table, label = '') =>
   post('/api/import/sqlite/commit', { token, table, label }, T_HEAVY)
+// 取消导入向导的临时会话（尽力而为：会话可能已提交/过期，调用方忽略错误）
+export const cancelImport = (token) =>
+  post('/api/import/cancel', { token: String(token ?? '') })
 
 // ---- 远程数据库（P1）----
 export const getDbDrivers = () => api('/api/db/drivers')
@@ -138,7 +141,8 @@ export const statsPaired = (source, prep, y, group) =>
   post('/api/stats/paired', { source, prep, y, group }, T_HEAVY)
 export const formatCode = (code) => post('/api/code/format', { code })
 // 一键完整脚本：数据准备 + 绘图代码 + 依赖清单头（后端组装，与可复现包 figure.R 同源）
-export const exportFullScript = (spec, code) => post('/api/script/export', { spec, code }, T_HEAVY)
+export const exportFullScript = (spec, code, pinId = '') =>
+  post('/api/script/export', withPinId({ spec, code }, pinId), T_HEAVY)
 // pinId（可选）：图库「代码图」条目的快照 id。非空时后端用该条目保存的数据快照
 // 作为 df（而非按当前 spec 解析数据），避免重载/切换数据集后画错数据。
 // 省略或空串 = 旧的正常 raw render 行为。
@@ -148,9 +152,16 @@ export const rawRender = (code, spec, { width = 800, height = 500, dpi = 150 } =
   return post('/api/rawrender', body, T_HEAVY)
 }
 
+// 代码图导出的可选快照作用域：pinId 非空时后端按该代码图条目保存的数据快照导出/检查/打包，
+// 不再按当前 spec 解析数据；空串/未传 = 旧行为（省略 body.pinId）。
+function withPinId(body, pinId) {
+  if (pinId !== null && pinId !== undefined && String(pinId) !== '') body.pinId = String(pinId)
+  return body
+}
+
 // code 非空时按代码导出（代码图）；否则按 spec 导出
-export const exportPlot = async (spec, { width = 1600, height = 1000, dpi = 300, format = 'png', code = '' } = {}) => {
-  const res = await post('/api/export', { spec, width, height, dpi, format, code }, T_HEAVY)
+export const exportPlot = async (spec, { width = 1600, height = 1000, dpi = 300, format = 'png', code = '', pinId = '' } = {}) => {
+  const res = await post('/api/export', withPinId({ spec, width, height, dpi, format, code }, pinId), T_HEAVY)
   if (!res.ok || !res.url) throw new Error(res.error || '导出失败')
   const r = await fetch(res.url)
   if (!r.ok) throw new Error(`下载导出文件失败: HTTP ${r.status}`)
@@ -159,14 +170,17 @@ export const exportPlot = async (spec, { width = 1600, height = 1000, dpi = 300,
 }
 
 // 导出前检查（白底 / 尺寸 / dpi / 矢量 / 字体 / 字号；可选期刊模板）
-export const checkExport = (spec, { width = 1600, height = 1000, dpi = 300, format = 'png', journal = '', code = '' } = {}) =>
-  post('/api/export/check', { spec, width, height, dpi, format, journal, code }, T_HEAVY)
+export const checkExport = (spec, { width = 1600, height = 1000, dpi = 300, format = 'png', journal = '', code = '', pinId = '' } = {}) =>
+  post('/api/export/check', withPinId({ spec, width, height, dpi, format, journal, code }, pinId), T_HEAVY)
 
 export const getJournalTemplates = () => api('/api/journal/templates')
 
 // 可复现包：图 + 数据 + 代码 + sessionInfo + 图注 + 项目文件（zip）
-export const bundlePlot = (spec, { width = 1600, height = 1000, dpi = 300, journal = '', projectId = '', code = '' } = {}) =>
-  post('/api/bundle', { spec, width, height, dpi, journal, projectId, code }, T_HEAVY)
+export const bundlePlot = (spec, { width = 1600, height = 1000, dpi = 300, journal = '', projectId = '', code = '', pinId = '' } = {}) =>
+  post('/api/bundle', withPinId({ spec, width, height, dpi, journal, projectId, code }, pinId), T_HEAVY)
+
+// 导出结果契约 JSON：后端 POST /api/contract 返回 { ok, result, issues }
+export const exportContract = (payload) => post('/api/contract', payload || {}, T_HEAVY)
 
 export const getPlotly = (spec, { width = 800, height = 500 } = {}) =>
   post('/api/plotly', { spec, width, height }, T_HEAVY)

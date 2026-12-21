@@ -15,11 +15,11 @@
 
 import { spawnSync } from 'node:child_process'
 import {
-  cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
-  readFileSync, rmSync, statSync
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync,
+  readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -37,6 +37,44 @@ function git(args) {
   const r = spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' })
   if (r.error) throw new Error(`git ${args.join(' ')} 启动失败：${r.error.message}`)
   return r
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  } catch {
+    const end = Date.now() + ms
+    while (Date.now() < end) { /* 极简退避 */ }
+  }
+}
+
+/** Windows 上杀毒/索引器可能短暂占用刚写完的文件：仅对可重试错误重命名，最终仍抛原始错误。 */
+function replaceFileWithRetry(from, to, attempts = 10, delayMs = 100) {
+  let lastErr = null
+  for (let i = 0; i < attempts; i++) {
+    try {
+      renameSync(from, to)
+      return
+    } catch (e) {
+      lastErr = e
+      const retryable = ['EPERM', 'EACCES', 'EBUSY'].includes(e && e.code)
+      if (!retryable || i === attempts - 1) break
+      sleepSync(delayMs)
+    }
+  }
+  throw lastErr
+}
+
+// 不用 fs.cpSync：Node 24/Windows 上源路径含非 ASCII/空格/撇号时 cpSync 会原生崩溃
+// （0xC0000409）。逐项 readdir + copyFile 已验证可用，并保持目录结构。
+function copyTree(src, dest) {
+  mkdirSync(dest, { recursive: true })
+  for (const ent of readdirSync(src, { withFileTypes: true })) {
+    const s = join(src, ent.name)
+    const d = join(dest, ent.name)
+    if (ent.isDirectory()) copyTree(s, d)
+    else if (ent.isFile() || ent.isSymbolicLink()) copyFileSync(s, d)
+  }
 }
 
 // ---- 0) 工作区必须是干净的：git archive HEAD 不会包含未提交/未跟踪改动 ----
@@ -194,7 +232,7 @@ try {
 
   // ---- 3) 拷入构建产物 ----
   console.log('== 拷入 dist/ ==')
-  cpSync(join(ROOT, 'dist'), join(staging, 'src', 'dist'), { recursive: true })
+  copyTree(join(ROOT, 'dist'), join(staging, 'src', 'dist'))
   if (!existsSync(join(staging, 'src', 'dist', 'index.html'))) {
     throw new Error('staging 中缺少 dist/index.html')
   }
@@ -208,8 +246,46 @@ try {
   const out = join(outDir, `glyph-${version()}.zip`)
   console.log('== 压缩 →', out, '==')
   if (process.platform === 'win32') {
-    run('powershell', ['-NoProfile', '-Command',
-      `Compress-Archive -Path (Join-Path '${staging.replace(/'/g, "''")}' 'src\\*') -DestinationPath '${out.replace(/'/g, "''")}' -Force`])
+    // 不用 Compress-Archive：Windows PowerShell 5.1 会写入反斜杠条目名（不符合 ZIP 规范）。
+    // 用 .NET ZipArchive 逐文件建包并把相对路径统一成 '/'，跨平台解压都能得到正确目录。
+    // 先写 out 同目录的临时文件，完整成功后再原子替换最终 out：中途失败/被锁不会留下
+    // 半成品 zip 冒充发布包；失败清理临时文件，且不覆盖原始异常。
+    const tmpOut = join(outDir, `.${basename(out)}.partial`)
+    const zipScript = join(staging, 'zip.ps1')
+    const ps = [
+      'param([string]$src, [string]$out)',
+      "$ErrorActionPreference = 'Stop'",
+      'Add-Type -AssemblyName System.IO.Compression',
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+      "if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }",
+      "$root = (Resolve-Path -LiteralPath $src).ProviderPath.TrimEnd([char[]]@([IO.Path]::DirectorySeparatorChar)) + [IO.Path]::DirectorySeparatorChar",
+      '$fs = [IO.File]::Open($out, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)',
+      '$zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)',
+      'try {',
+      '  $files = Get-ChildItem -LiteralPath $src -Recurse -File -Force | Sort-Object FullName',
+      '  foreach ($f in $files) {',
+      "    $rel = $f.FullName.Substring($root.Length).Replace([IO.Path]::DirectorySeparatorChar, '/')",
+      '    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null',
+      '  }',
+      '} finally {',
+      '  $zip.Dispose()',
+      '  $fs.Dispose()',
+      '}'
+    ].join('\n')
+    writeFileSync(zipScript, ps, 'utf8')
+    try {
+      run('powershell', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', zipScript, srcDir, tmpOut])
+      if (!existsSync(tmpOut) || statSync(tmpOut).size === 0) {
+        throw new Error('临时发布压缩包未生成或为空：' + tmpOut)
+      }
+      replaceFileWithRetry(tmpOut, out)
+    } catch (e) {
+      // 清理临时产物失败绝不能覆盖真正的压缩/重命名异常（原错误优先保留）
+      try {
+        if (existsSync(tmpOut)) unlinkSync(tmpOut)
+      } catch { /* 文件仍被外部锁住时保留临时件，但原始异常优先 */ }
+      throw e
+    }
   } else {
     // 从 staging 里打包 src 内容，使解压后直接得到仓库结构
     rmSync(join(staging, 'src.zip'), { force: true })
@@ -218,5 +294,10 @@ try {
   if (!existsSync(out) || statSync(out).size === 0) throw new Error('发布压缩包未生成或为空：' + out)
   console.log('完成:', out, `(${statSync(out).size} 字节)`)
 } finally {
-  rmSync(staging, { recursive: true, force: true })
+  try {
+    rmSync(staging, { recursive: true, force: true })
+  } catch (e) {
+    // 清理失败只告警，不覆盖 try 中已经抛出的原始异常/成功结果
+    console.warn(`[警告] 清理临时 staging 失败（忽略）：${e && e.message || e}`)
+  }
 }

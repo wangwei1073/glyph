@@ -114,17 +114,42 @@
   if (!length(v) || is.na(v)) default else v
 }
 
+# estimate 的显式标量展示文本：JSON 标准不能表示 Inf/NaN（jsonlite 在 na="null"
+# 下会把无限值序列化成 null），因此始终提供独立字符串字段 estimateText：
+#   +Inf -> "Inf"，-Inf -> "-Inf"，缺失/非有限其余情况 -> ""；
+#   有限值按与前端 num() 相同的习惯（整数原样，小数最多 4 位去尾零）格式化。
+.stats_estimate_text <- function(x) {
+  if (is.null(x) || !length(x)) return("")
+  v <- suppressWarnings(as.numeric(x[[1]]))
+  if (length(v) != 1L || is.na(v)) return("")
+  if (is.infinite(v)) return(if (v > 0) "Inf" else "-Inf")
+  if (!is.finite(v)) return("")
+  if (v == trunc(v) && abs(v) < 1e15) {
+    return(format(v, scientific = FALSE, trim = TRUE, digits = 15))
+  }
+  s <- sprintf("%.4f", v)
+  s <- sub("0+$", "", s)
+  s <- sub("\\.$", "", s)
+  if (identical(s, "-0")) s <- "0"
+  s
+}
+
 .stats_result <- function(method, stat = NA_real_, df = NA_real_, p = NA_real_,
                           estimate = NA_real_, estimate_name = "", n = NA_integer_,
                           groups = character(0), notes = character(0), code = character(0),
-                          extra = list(), vars = character(0), pairs = list()) {
+                          extra = list(), vars = character(0), pairs = list(),
+                          pMethod = method$id %||% "", warnings = character(0)) {
   list(
     method = method$id %||% "",
     methodLabel = method$label %||% "",
     statistic = .stats_num1(stat),
     df = .stats_num1(df),
     p = .stats_num1(p),
+    # 统一顶层字段：所有检验都带 pMethod / warnings，消费方无需分路由判断
+    pMethod = as.character(pMethod %||% "")[1],
+    warnings = as.list(warnings %||% character(0)),
     estimate = .stats_num1(estimate),
+    estimateText = .stats_estimate_text(estimate),
     estimateName = estimate_name,
     n = as.integer(.stats_num1(n)),
     groups = as.list(groups),
@@ -136,6 +161,33 @@
     pairs = pairs,
     extra = extra
   )
+}
+
+# 生成代码的列名转义：语法名保留惯用的 df$col，其余用 df[["col name"]]；
+# R 公式里的特殊名字（"." 展开全部列、"..."、"..1" 等）绝不能用裸名或反引号
+# 作为公式项，统一改写为 df[["..."]] 表达式；其他非语法名仍用反引号。
+.stats_is_formula_special <- function(nm) {
+  nm <- as.character(nm)[1]
+  !is.na(nm) && nzchar(nm) &&
+    (grepl("^\\.+$", nm) || grepl("^\\.\\.[0-9]+$", nm))
+}
+
+.stats_is_syntactic_name <- function(nm) {
+  nm <- as.character(nm)[1]
+  !is.na(nm) && nzchar(nm) && !.stats_is_formula_special(nm) &&
+    identical(make.names(nm, unique = FALSE), nm) &&
+    !grepl("^\\.\\.[0-9]", nm)
+}
+
+.stats_df_col <- function(nm, df_name = "df") {
+  nm <- as.character(nm)[1]
+  if (.stats_is_syntactic_name(nm)) paste0(df_name, "$", nm) else .df_col(df_name, nm)
+}
+
+.stats_formula_term <- function(nm, df_name = "df") {
+  nm <- as.character(nm)[1]
+  if (.stats_is_formula_special(nm)) return(.df_col(df_name, nm))
+  if (.stats_is_syntactic_name(nm)) nm else r_backtick(nm)
 }
 
 # 多组两两比较的 p 值（供图上标注按对取值）
@@ -178,8 +230,12 @@
     }
   }, add = TRUE)
   set.seed(seed)
-  ct <- suppressWarnings(stats::chisq.test(tab, simulate.p.value = TRUE, B = B))
-  list(statistic = .stats_num1(ct$statistic), df = .stats_num1(ct$parameter),
+  # correct = FALSE：统计量始终是未校正 Pearson χ²（含极端情况下退化为 2×2 时），
+  # 与 notes / statisticMethod 的说明及生成代码一致。
+  ct <- suppressWarnings(stats::chisq.test(tab, correct = FALSE, simulate.p.value = TRUE, B = B))
+  d <- dim(tab)
+  df_pearson <- if (length(d) == 2L) as.numeric(d[1] - 1L) * as.numeric(d[2] - 1L) else NA_real_
+  list(statistic = .stats_num1(ct$statistic), df = .stats_num1(df_pearson),
        p = .stats_num1(ct$p.value))
 }
 
@@ -242,8 +298,10 @@
       groups = c(y, x), notes = notes, vars = c(y, x),
       code = c("# 相关分析",
                if (identical(est_name, "rho"))
-                 sprintf("stats::cor.test(df$%s, df$%s, method = \"spearman\")", y, x)
-               else sprintf("stats::cor.test(df$%s, df$%s, method = \"pearson\")", y, x))
+                 sprintf("stats::cor.test(%s, %s, method = \"spearman\")",
+                         .stats_df_col(y), .stats_df_col(x))
+               else sprintf("stats::cor.test(%s, %s, method = \"pearson\")",
+                            .stats_df_col(y), .stats_df_col(x)))
     ))
   }
 
@@ -273,7 +331,9 @@
       stop(sprintf("配对差值恒为常数（%d 对），配对 t 检验无定义；请检查分组是否为同一样本的重复测量",
                    k))
     }
-    tt <- stats::t.test(ps$a, ps$b, paired = TRUE)
+    # 方向统一为「第二水平 − 第一水平」：t 统计量与 d_z 都按 b - a，
+    # 否则会出现 t 为负而 d_z 为正的符号矛盾。
+    tt <- stats::t.test(ps$b, ps$a, paired = TRUE)
     d_z <- mean(diff) / sdd
     norm_d <- .stats_check_normality(diff)
     notes <- c(
@@ -293,12 +353,12 @@
       extra = list(k = k, n_incomplete = ps$n_incomplete,
                    difference = "second - first"),
       code = c("# 配对 t 检验（按原行序逐位置配对；不完整对整对删除）",
-               sprintf("pair_g <- as.character(df$%s)", group),
-               sprintf("pair1 <- df$%s[!is.na(pair_g) & pair_g == %s]", y, r_string(lv_raw[1])),
-               sprintf("pair2 <- df$%s[!is.na(pair_g) & pair_g == %s]", y, r_string(lv_raw[2])),
+               sprintf("pair_g <- as.character(%s)", .stats_df_col(group)),
+               sprintf("pair1 <- %s[!is.na(pair_g) & pair_g == %s]", .stats_df_col(y), r_string(lv_raw[1])),
+               sprintf("pair2 <- %s[!is.na(pair_g) & pair_g == %s]", .stats_df_col(y), r_string(lv_raw[2])),
                "stopifnot(length(pair1) == length(pair2))",
                "ok <- !is.na(pair1) & !is.na(pair2)",
-               "t.test(pair1[ok], pair2[ok], paired = TRUE)")
+               "t.test(pair2[ok], pair1[ok], paired = TRUE)")
     ))
   }
 
@@ -341,8 +401,9 @@
                    sprintf("%s (n=%d)", lv[2], length(b))),
         notes = notes, vars = c(y, group),
         code = c("# 两样本均值比较",
-                 sprintf("t.test(df$%s[df$%s == %s], df$%s[df$%s == %s])",
-                         y, group, r_string(lv[1]), y, group, r_string(lv[2])))
+                 sprintf("t.test(%s[%s == %s], %s[%s == %s])",
+                         .stats_df_col(y), .stats_df_col(group), r_string(lv[1]),
+                         .stats_df_col(y), .stats_df_col(group), r_string(lv[2])))
       ))
     }
 
@@ -359,8 +420,9 @@
         vars = c(y, group),
         notes = c("非参数检验，比较分布位置（中位数）"),
         code = c("# 两样本位置比较（非参数）",
-                 sprintf("wilcox.test(df$%s[df$%s == %s], df$%s[df$%s == %s])",
-                         y, group, r_string(lv[1]), y, group, r_string(lv[2])))
+                 sprintf("wilcox.test(%s[%s == %s], %s[%s == %s])",
+                         .stats_df_col(y), .stats_df_col(group), r_string(lv[1]),
+                         .stats_df_col(y), .stats_df_col(group), r_string(lv[2])))
       ))
     }
 
@@ -385,7 +447,8 @@
           notes = notes, vars = c(y, group),
           pairs = .stats_pairwise(dy, factor(dg), "t"),
           code = c("# 单因素方差分析",
-                   sprintf("fit <- aov(%s ~ %s, data = df)", y, group),
+                   sprintf("fit <- aov(%s ~ %s, data = df)",
+                           .stats_formula_term(y), .stats_formula_term(group)),
                    "summary(fit)")
         ))
       }
@@ -400,7 +463,8 @@
         notes = c("非参数检验，比较各组分布位置",
                   "两两比较 p 值已用 Holm 法做多重比较校正"),
         code = c("# Kruskal-Wallis 检验",
-                 sprintf("kruskal.test(%s ~ %s, data = df)", y, group))
+                 sprintf("kruskal.test(%s ~ %s, data = df)",
+                         .stats_formula_term(y), .stats_formula_term(group)))
       ))
     }
 
@@ -419,19 +483,28 @@
       ft <- tryCatch(stats::fisher.test(tab), error = function(e) e)
       if (inherits(ft, "error")) stop(sprintf("Fisher 精确检验失败: %s", conditionMessage(ft)))
       ft_est <- suppressWarnings(as.numeric(ft$estimate))
-      has_or <- length(ft_est) == 1 && is.finite(ft_est[1])
+      has_or <- length(ft_est) == 1L && !is.na(ft_est[1])
+      infinite_or <- has_or && is.infinite(ft_est[1])
       fisher_notes <- c("Fisher 精确检验适用于小样本/稀疏列联表")
-      if (!has_or) fisher_notes <- c(fisher_notes, "r×c 列联表没有单一优势比，estimate 记为 NA")
-      return(.stats_result(
+      if (!has_or) {
+        fisher_notes <- c(fisher_notes, "r×c 列联表没有单一优势比，estimate 记为 NA")
+      } else if (infinite_or) {
+        fisher_notes <- c(fisher_notes,
+                          "2×2 列联表存在零格，条件最大似然优势比为无穷大（estimate = Inf）；不代表无关联")
+      }
+      res <- .stats_result(
         m, stat = NA_real_, df = NA_real_, p = ft$p.value,
         estimate = if (has_or) ft_est[1] else NA_real_,
         estimate_name = "odds ratio",
         n = sum(tab), groups = c(y, group), vars = c(y, group),
         notes = fisher_notes,
-        extra = list(pMethod = "fisher.test", oddsRatio = has_or),
+        pMethod = "fisher.test",
+        extra = list(pMethod = "fisher.test", oddsRatio = has_or,
+                     infiniteOddsRatio = infinite_or),
         code = c("# Fisher 精确检验",
-                 sprintf("fisher.test(table(df$%s, df$%s))", y, group))
-      ))
+                 sprintf("fisher.test(table(%s, %s))", .stats_df_col(y), .stats_df_col(group)))
+      )
+      return(res)
     }
     if (!identical(id, "chisq.test")) {
       stop(sprintf("方法 %s 不适用于「分类 + 分类」组合", id))
@@ -454,7 +527,7 @@
                        small_pct, min_expected))
     warn_txt <- ""
     code <- c("# 卡方独立性检验",
-              sprintf("chisq.test(table(df$%s, df$%s))", y, group))
+              sprintf("chisq.test(table(%s, %s))", .stats_df_col(y), .stats_df_col(group)))
     if (warn) {
       is_2x2 <- identical(dim(tab), c(2L, 2L))
       p_method <- if (is_2x2) "fisher.test" else "simulated.chisq"
@@ -467,7 +540,7 @@
           warn_txt <- "期望频数 < 5：p 值已改用 Fisher 精确检验"
           notes <- c(notes, sprintf("提示：%s（fisher.test）；统计量为未校正 Pearson χ²", warn_txt))
           code <- c("# 卡方独立性检验（期望频数 < 5：p 值采用 Fisher 精确检验）",
-                    sprintf("tab <- table(df$%s, df$%s)", y, group),
+                    sprintf("tab <- table(%s, %s)", .stats_df_col(y), .stats_df_col(group)),
                     "fisher.test(tab)")
         } else {
           p_method <- "simulated.chisq"
@@ -483,10 +556,13 @@
         notes <- c(notes, sprintf("提示：%s（固定种子 %d）；统计量为未校正 Pearson χ²",
                                   warn_txt, .stats_chisq_sim_seed))
         code <- c("# 卡方独立性检验（期望频数 < 5：p 值采用 Monte Carlo 模拟）",
-                  sprintf("tab <- table(df$%s, df$%s)", y, group),
+                  sprintf("tab <- table(%s, %s)", .stats_df_col(y), .stats_df_col(group)),
                   sprintf("set.seed(%dL)", .stats_chisq_sim_seed),
-                  sprintf("suppressWarnings(chisq.test(tab, simulate.p.value = TRUE, B = %d))",
-                          .stats_chisq_sim_B))
+                  sprintf("ct <- suppressWarnings(chisq.test(tab, correct = FALSE, simulate.p.value = TRUE, B = %d))",
+                          .stats_chisq_sim_B),
+                  "# 模拟 p 值的 chisq.test 对象不带渐近 df；Pearson χ² 的自由度仍为 (r-1)(c-1)",
+                  "ct$parameter <- c(df = (nrow(tab) - 1) * (ncol(tab) - 1))",
+                  "ct")
       }
     } else {
       notes <- c(notes, "期望频数均 ≥ 5，p 值来自 Pearson 卡方检验")
@@ -499,12 +575,12 @@
                    smallExpected = warn, pMethod = p_method,
                    warning = warn_txt,
                    statisticMethod = if (warn) "pearson.uncorrected" else "chisq.test.default"),
+      pMethod = p_method,
+      warnings = if (nzchar(warn_txt)) warn_txt else character(0),
       code = code
     )
-    # 同时提供顶层字段，便于只读取轻量 result 的 UI / API 消费方展示警告与方法
-    res$pMethod <- p_method
+    # 期望频数矩阵仍是顶层字段，便于只读取轻量 result 的 UI / API 消费方
     res$expected <- expected
-    res$warnings <- as.list(if (nzchar(warn_txt)) warn_txt else character(0))
     return(res)
   }
 

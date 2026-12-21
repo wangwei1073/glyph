@@ -245,17 +245,20 @@ async function collectEmbeddedData() {
 
 async function saveProject() {
   const embedded = await collectEmbeddedData()
-  // mode 判定必须看显式渲染意图 renderMode：spec 模式渲染也会回填 last.code（后端生成的代码），
-  // 只看 code 存在与否会把所有项目都存成 'code'，载入时走错分支
-  const isCodePlot = spec.renderMode === 'code' && !!spec.codeSource
+  // 只按「已提交/被接受的」渲染意图保存：runCode 在飞的临时代码可能随后失败回滚，
+  // 不能用临时 renderMode/codeSource/codePinId 把未接受（甚至坏）的代码写进项目。
+  const committed = spec.committedCodeState
+  const isCodePlot = committed.mode === 'code' && !!committed.codeSource
   const payload = {
     app: 'ggplotgui',
     format: PROJECT_FORMAT,
     savedAt: new Date().toISOString(),
     projectId: spec.projectId,
     mode: isCodePlot ? 'code' : 'spec',
-    code: isCodePlot ? spec.codeSource : null,
-    renderOpts: isCodePlot ? { ...spec.renderOpts } : null,
+    code: isCodePlot ? committed.codeSource : null,
+    // 代码图来自图库条目时记录快照作用域，重载后导出/重渲染仍用保存时的数据快照
+    codePinId: isCodePlot ? (committed.codePinId || '') : '',
+    renderOpts: isCodePlot ? committed.renderOpts : null,
     spec: spec.spec,
     data: embedded
   }
@@ -310,8 +313,12 @@ function loadProjectClick() {
         spec.renderOpts = { ...spec.renderOpts, ...(project.renderOpts || {}) }
         spec.pendingCode = project.code
         // 统一走 store.runCode：设置显式代码模式意图、作废旧的在飞渲染、成功才写 last
-        const rr = await spec.runCode(project.code)
-        if (rr && rr.ok) {
+        // 普通代码项目没有 codePinId → 传 undefined 保持原行为（不把空串/字面量当 pinId）
+        const rr = await spec.runCode(project.code, { pinId: project.codePinId || undefined })
+        if (rr && rr.superseded) {
+          // 已被更新的渲染请求取代：不报失败/成功 toast；以当前实际 last 是否已是代码图决定收尾
+          renderedCode = !!(spec.last && spec.last.renderedFromCode)
+        } else if (rr && rr.ok) {
           renderedCode = true
         } else {
           ElMessage.warning('代码图渲染失败：' + ((rr && rr.error) || '未知错误'))

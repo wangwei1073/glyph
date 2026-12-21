@@ -286,11 +286,18 @@ ggspec_export <- function(spec, meta, state, width, height, dpi, format) {
 # 从「代码图」导出：直接渲染这段代码，而不是按 spec 渲染。
 # 代码图是由代码绘制的，spec 里可能没有任何图层 —— 之前用户点导出会得到一张空白图，
 # 而且不报错（静默错误），比直接失败更糟。
-ggspec_export_code <- function(code, spec, state, width, height, dpi, format) {
+ggspec_export_code <- function(code, spec, state, width, height, dpi, format,
+                               data_df = NULL) {
   format <- match.arg(format, c("png", "svg", "pdf", "tiff", "emf"))
   if (!nzchar(code %||% "")) stop("没有可导出的代码")
-  # 代码里通常用 df 引用数据，这里按 spec 的数据源解析后注入求值环境
-  data_df <- tryCatch(ggspec_resolve_data(spec %||% list(), state), error = function(e) NULL)
+  # 代码里通常用 df 引用数据。调用方（/api/export、/api/bundle）已经按
+  # pinId 快照或当前 spec 解析好数据时通过 data_df 显式传入；直接调用本函数
+  # 且未传数据时再按 spec 解析，保持向后兼容。
+  # 注意不能用 is.null(data_df) 区分“未传”与“解析结果为空”：空数据也应当
+  # 交给求值环境成为 data.frame()，而不是在这里静默再次解析另一份数据。
+  if (missing(data_df)) {
+    data_df <- tryCatch(ggspec_resolve_data(spec %||% list(), state), error = function(e) NULL)
+  }
   rf <- ggspec_render_file(code, data_df, width = width, height = height,
                            dpi = dpi, format = format)
   rf$code <- code
@@ -305,7 +312,8 @@ ggspec_export_code <- function(code, spec, state, width, height, dpi, format) {
 }
 
 ggspec_export_check <- function(spec, meta, state, width = 1600, height = 1000,
-                                dpi = 300, format = "png", journal = NULL, code = NULL) {
+                                dpi = 300, format = "png", journal = NULL, code = NULL,
+                                data_df = NULL) {
   format <- match.arg(format, c("png", "svg", "pdf", "tiff", "emf"))
   tpl <- journal_get(journal)
   issues <- list()
@@ -333,8 +341,13 @@ ggspec_export_check <- function(spec, meta, state, width = 1600, height = 1000,
   # 求值期间代码里的 print(p)/plot(p) 也必须落到临时设备，不能污染工作目录。
   plot <- tryCatch(.ggspec_with_dummy_device({
     if (is_code) {
-      data_df <- tryCatch(ggspec_resolve_data(spec %||% list(), state), error = function(e) NULL)
-      env <- .ggspec_eval_env(data_df)
+      # 代码图：优先使用调用方按 pinId 快照传入的数据（与 /api/rawrender 同一份），
+      # 未传时才按当前 spec 解析。
+      d_eval <- data_df
+      if (is.null(d_eval)) {
+        d_eval <- tryCatch(ggspec_resolve_data(spec %||% list(), state), error = function(e) NULL)
+      }
+      env <- .ggspec_eval_env(d_eval)
       ev <- .ggspec_eval(code, env)
       if (!is.null(ev$error)) stop(ev$error)
       .ggspec_pick_plot(ev$result, env)

@@ -6,7 +6,8 @@ import { useSpecStore } from '../stores/spec'
 import { useMetaStore } from '../stores/meta'
 import { useDataStore } from '../stores/data'
 import { usePinStore } from '../stores/pins'
-import { exportPlot, downloadBlob, genCode, getPlotly, checkExport, getJournalTemplates, bundlePlot } from '../api'
+import { exportPlot, downloadBlob, genCode, getPlotly, checkExport, getJournalTemplates, bundlePlot, exportContract } from '../api'
+import { deliverContract } from '../contractExport'
 import StatsPanel from './StatsPanel.vue'
 import CodeEditor from './CodeEditor.vue'
 import { useUiStore } from '../stores/ui'
@@ -52,10 +53,14 @@ const cvdStyle = computed(() => {
 // 代码图没有图层，按 spec 走会导出一张空白图（而且不报错）。
 const activeCode = computed(() =>
   (spec.last && spec.last.renderedFromCode) ? (spec.last.code || '') : '')
+// 代码图的数据快照作用域：只有当前 last 确实是代码图结果时才带 pinId；
+// 导出/检查/打包带它后后端按该图库条目保存的数据快照渲染，不受当前所选数据集影响。
+const activePinId = computed(() =>
+  (spec.last && spec.last.renderedFromCode && spec.codePinId) ? String(spec.codePinId) : '')
 // 代码图模式：/api/plotly 只接受 spec，无法渲染原始代码 → 交互预览在代码图下禁用。
-// （意图 renderMode 或 last 的来源标记任一为代码都算，避免切换瞬间误用旧 spec）
-const codeMode = computed(() =>
-  spec.renderMode === 'code' || !!(spec.last && spec.last.renderedFromCode))
+// 与 App 的自动渲染守卫、EditorTabs 的锁定、顶栏「代码图 / 返回我的图」统一读 store 的
+// 显式意图 codeMode（renderMode==='code'）。失败/过期的 runCode 会在 store 里回到已提交意图。
+const codeMode = computed(() => spec.codeMode)
 const plotlyHint = computed(() => {
   if (codeMode.value) return '代码图模式不支持交互预览：先点画布顶栏「返回我的图」，按当前图层设置出图后再用'
   return plotlyOn.value ? '生成可缩放、可悬停的交互图' : 'plotly 扩展已在「高级 → 扩展管理」中关闭'
@@ -318,7 +323,10 @@ const checkIcon = (level) => ({
 async function runExportCheck(format, { silentPass = false } = {}) {
   checking.value = true
   try {
-    const res = await checkExport(spec.spec, { ...exportOpts.value, format, journal: journalId.value, code: activeCode.value })
+    const res = await checkExport(spec.spec, {
+      ...exportOpts.value, format, journal: journalId.value,
+      code: activeCode.value, pinId: activePinId.value
+    })
     checkIssues.value = res.issues || []
     checkInfo.value = res.info || null
     const blocking = checkIssues.value.some(i => i.level === 'warn' || i.level === 'fail')
@@ -368,6 +376,7 @@ function applyFix(fix) {
 
 async function doExport(format) {
   if (format === 'bundle') return bundleNow()
+  if (format === 'contract') return exportContractJson()
   if (format === 'check') {
     if (!spec.hasPlot) return ElMessage.warning('先渲染一张图再检查')
     pendingFormat.value = 'png'
@@ -382,13 +391,49 @@ async function doExport(format) {
   if (!blocking) await exportNow(format)
 }
 
+// ---- 结果契约（MedSuite ResultSchema v1）导出：当前 PNG + 同名契约 JSON 成对交付 ----
+async function exportContractJson() {
+  if (!spec.last || !spec.hasPlot) { ElMessage.warning('先渲染一张图再导出结果契约'); return }
+  if (exporting.value) return
+  exporting.value = true
+  try {
+    // 以「当前 last 实际是什么图」决定契约口径：
+    // last 来自代码图 → 代码模式，不发送无关的 spec.spec，仅附 notes 说明代码图；
+    // 否则为规格图，发送真实 spec。代码取该最后结果的代码（activeCode 或 last.code）。
+    const isCodePlot = !!(spec.last && spec.last.renderedFromCode)
+    const code = isCodePlot
+      ? (activeCode.value || (spec.last && spec.last.code) || '')
+      : ((spec.last && spec.last.code) || '')
+    const out = await deliverContract({
+      mode: isCodePlot ? 'code' : 'spec',
+      title: (spec.spec.labs && spec.spec.labs.title) || 'Glyph figure',
+      code,
+      spec: spec.spec,
+      last: spec.last,
+      exportContract,
+      download: downloadBlob
+    })
+    const n = out.issues.length
+    ElMessage.success(n
+      ? `已导出结果契约：${out.pngName} + ${out.jsonName}（附 ${n} 条校验提示）`
+      : `已导出结果契约：${out.pngName} + ${out.jsonName}`)
+  } catch (e) {
+    ElMessage.error('导出结果契约失败：' + ((e && e.message) || e))
+  } finally {
+    exporting.value = false
+  }
+}
+
 // 可复现包：图 + 数据 + 代码 + sessionInfo + 图注 + 项目文件
 async function bundleNow() {
   if (!spec.hasPlot) return ElMessage.warning('先渲染一张图再打包')
   exporting.value = true
   try {
     const { width, height, dpi } = exportOpts.value
-    const res = await bundlePlot(spec.spec, { width, height, dpi, journal: journalId.value, projectId: spec.projectId, code: activeCode.value })
+    const res = await bundlePlot(spec.spec, {
+      width, height, dpi, journal: journalId.value, projectId: spec.projectId,
+      code: activeCode.value, pinId: activePinId.value
+    })
     if (!res.ok || !res.url) throw new Error(res.error || '打包失败')
     const r = await fetch(res.url)
     if (!r.ok) throw new Error(`下载失败: HTTP ${r.status}`)
@@ -406,7 +451,9 @@ async function exportNow(format) {
   exporting.value = true
   try {
     const { width, height, dpi } = exportOpts.value
-    const { blob, filename } = await exportPlot(spec.spec, { width, height, dpi, format, code: activeCode.value })
+    const { blob, filename } = await exportPlot(spec.spec, {
+      width, height, dpi, format, code: activeCode.value, pinId: activePinId.value
+    })
     downloadBlob(blob, filename)
     ElMessage.success(`已导出 ${filename}`)
   } catch (e) {
@@ -557,7 +604,7 @@ async function purgePlotly() {
     </div>
 
     <!-- 代码图状态：放在顶栏而不是浮在画布上，避免遮挡图表 -->
-    <template v-if="spec.last.renderedFromCode">
+    <template v-if="codeMode">
       <span class="ch-sep" />
       <div class="ch-group">
         <el-tooltip content="当前画布显示的是从图库打开的代码图。它由代码绘制，主题、配色、标度等设置对它不生效；点右侧「返回我的图」可按当前设置重新出图" placement="bottom">
@@ -687,7 +734,7 @@ async function purgePlotly() {
     <!-- 只用 zoom100 控制缩放；渲染中不做透明度变化。
          浏览器在新 src 加载完成前会继续显示旧的帧，所以不会闪白，
          渲染进展由右上角转圈提示。 -->
-    <img v-if="imgSrc && (spec.hasContent || spec.last.renderedFromCode)"
+    <img v-if="imgSrc && (spec.hasContent || codeMode)"
       :src="imgSrc" class="gg-canvas-img" :class="{ zoom100 }"
       :style="cvdStyle" alt="plot" />
     <div v-else-if="!spec.last.error" class="gg-empty-hint">
@@ -816,6 +863,7 @@ async function purgePlotly() {
           <el-dropdown-item command="pdf">PDF 矢量</el-dropdown-item>
           <el-dropdown-item command="tiff" divided>TIFF 位图（投稿常用，LZW 压缩）</el-dropdown-item>
           <el-dropdown-item command="emf">EMF 矢量（Word）</el-dropdown-item>
+          <el-dropdown-item command="contract" divided>导出结果契约 JSON</el-dropdown-item>
         </el-dropdown-menu>
       </template>
     </el-dropdown>

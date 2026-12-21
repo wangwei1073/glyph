@@ -148,7 +148,10 @@ gen7 <- tryCatch(spec_to_code(spec7, META, STATE), error = function(e) e)
 chk("L2+L3 联动：代码生成", !inherits(gen7, "error"))
 chk("L2+L3 联动：标注为 ***", grepl('"\\*\\*\\*"', gen7$code))
 if (!inherits(gen7, "error")) {
-  chk("L2+L3 联动：含筛选代码", grepl("subset(", gen7$code, fixed = TRUE))
+  # 数据加工代码现由统一生成器输出安全 filter（with(df, ...) / .gg_filter_val）；
+  # 兼容旧版 subset(）输出，但不再要求某一种实现文本。
+  chk("L2+L3 联动：含筛选代码",
+      grepl("\\.gg_filter_val|subset\\(", gen7$code))
 }
 
 # ---------- 8) y 轴自动扩展（防止标注被裁 / 挤压标题）----------
@@ -178,6 +181,65 @@ if (!inherits(gen8, "error")) {
   chk("多标注渲染成功", !inherits(rf8, "error"))
   chk("无标注被裁掉的警告", !any(grepl("Removed.*rows", w)))
   if (!inherits(rf8, "error")) unlink(rf8$path)
+}
+
+# ---------- 8b) y 下限：低于数据的显式 yPos / 负 step 自动标注 ----------
+spec_low <- spec_box
+spec_low$sigMarks <- list(
+  list(kind = "bracket", group1 = "setosa", group2 = "versicolor", label = "***", yPos = 0),
+  list(kind = "text", group1 = "setosa", group2 = "virginica", label = "p = 0.02", yPos = -1))
+gen_low <- tryCatch(spec_to_code(spec_low, META, STATE), error = function(e) e)
+chk("低位标注：生成 y 轴范围成功", !inherits(gen_low, "error") &&
+      grepl("scale_y_continuous", gen_low$code, fixed = TRUE))
+if (!inherits(gen_low, "error")) {
+  lim_low <- regmatches(gen_low$code, regexpr("limits = c\\([^)]*\\)", gen_low$code))
+  nums_low <- as.numeric(strsplit(gsub("[^0-9.,\\-]", "", lim_low), ",")[[1]])
+  chk("低位标注：y 下限低于最低显式 yPos 并留余量",
+      length(nums_low) == 2 && is.finite(nums_low[1]) && nums_low[1] < -1)
+  chk("低位标注：y 上限仍覆盖数据最大值", length(nums_low) == 2 && nums_low[2] > max(iris$Sepal.Length))
+  d_low <- ggspec_resolve_data(spec_low, STATE)
+  w_low <- character(0)
+  rf_low <- withCallingHandlers(
+    tryCatch(ggspec_render_file(gen_low$eval_code, d_low, 560, 400, 96, "png"), error = function(e) e),
+    warning = function(e) { w_low <<- c(w_low, conditionMessage(e)); invokeRestart("muffleWarning") })
+  chk("低位标注：渲染成功", !inherits(rf_low, "error"))
+  chk("低位标注：无 removed rows 裁切警告", !any(grepl("Removed.*rows", w_low)))
+  if (!inherits(rf_low, "error")) unlink(rf_low$path)
+}
+
+# 负 step：自动位置按原顺序向下递减，不静默翻转；下限扩展到最低自动 y 以下
+d_neg <- ggspec_resolve_data(spec8, STATE)
+pos_neg <- .ggspec_sig_positions(d_neg, "Sepal.Length", 3, spec = spec8, x_col = "Species")
+pos_neg$step <- -4
+ys_neg <- .ggspec_sig_mark_ys(spec8$sigMarks, pos_neg)
+chk("负 step：自动 y 保持原顺序向下递减（start + step*(i-1)）",
+    length(ys_neg) == 3 && all(diff(ys_neg) < 0) &&
+      isTRUE(all.equal(as.numeric(ys_neg), as.numeric(pos_neg$start + pos_neg$step * (0:2)),
+                       tolerance = 1e-12)))
+lim_neg_txt <- .ggspec_sig_y_limit(d_neg, "Sepal.Length", spec8$sigMarks, pos_neg,
+                                   spec = spec8, x_col = "Species", ys = ys_neg)
+lim_neg_only <- regmatches(lim_neg_txt, regexpr("limits = c\\([^)]*\\)", lim_neg_txt))
+nums_neg <- as.numeric(strsplit(gsub("[^0-9.,\\-]", "", lim_neg_only), ",")[[1]])
+chk("负 step：y 下限扩展至最低标注以下并留余量",
+    length(nums_neg) == 2 && is.finite(nums_neg[1]) && nums_neg[1] < min(ys_neg))
+chk("负 step：y 上限覆盖最高标注", length(nums_neg) == 2 && nums_neg[2] > max(ys_neg))
+# 用同一组负 step 产生的递减 y 作为显式位置，完整走渲染并确认无 removed rows
+spec_neg <- spec_box
+spec_neg$sigMarks <- lapply(seq_along(spec8$sigMarks), function(i) {
+  m <- spec8$sigMarks[[i]]
+  m$yPos <- ys_neg[i]
+  m
+})
+gen_neg <- tryCatch(spec_to_code(spec_neg, META, STATE), error = function(e) e)
+chk("负 step/递减标注：代码生成成功", !inherits(gen_neg, "error"))
+if (!inherits(gen_neg, "error")) {
+  w_neg <- character(0)
+  rf_neg <- withCallingHandlers(
+    tryCatch(ggspec_render_file(gen_neg$eval_code, d_neg, 560, 400, 96, "png"), error = function(e) e),
+    warning = function(e) { w_neg <<- c(w_neg, conditionMessage(e)); invokeRestart("muffleWarning") })
+  chk("负 step/递减标注：渲染成功", !inherits(rf_neg, "error"))
+  chk("负 step/递减标注：无 removed rows 裁切警告", !any(grepl("Removed.*rows", w_neg)))
+  if (!inherits(rf_neg, "error")) unlink(rf_neg$path)
 }
 
 # ---------- 9) 中文字体兜底（ragg 下 sans 缺字）----------

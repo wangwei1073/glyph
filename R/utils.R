@@ -172,7 +172,16 @@ parse_json_body <- function(req) {
   txt <- read_body(req)
   if (!nzchar(trimws(txt))) return(list())
   Encoding(txt) <- "UTF-8"
-  jsonlite::fromJSON(txt, simplifyVector = FALSE)
+  trimmed <- trimws(sub("^\uFEFF", "", txt))
+  out <- jsonlite::fromJSON(txt, simplifyVector = FALSE)
+  # 空 body / JSON 对象保持普通 list()；顶层数组（[]、[1]、[{...}]）带
+  # json_array=TRUE 属性，供 API 守卫区分 "[]" 与 "{}"（二者解析后都是 list()）。
+  if (startsWith(trimmed, "[")) {
+    if (is.null(out)) out <- list()
+    if (!is.list(out)) out <- as.list(out)
+    attr(out, "json_array") <- TRUE
+  }
+  out
 }
 
 json_response <- function(obj, status = 200L) {

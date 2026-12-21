@@ -202,6 +202,9 @@ const state = {
   child: null,        // R 进程
   port: 0,            // Glyph 端口
   starting: false,
+  startEpoch: 0,      // 每次 stop() 递增：旧 epoch 的在飞启动必须放弃，不能起心跳/覆盖新启动
+  startPromise: null, // 当前启动尝试（可能包含等待被 stop 中止的旧尝试退出）
+  startAttemptEpoch: -1,
   lastError: '',
   workspace: '',      // 当前项目目录
   controlPort: DEFAULTS.controlPort,
@@ -238,31 +241,27 @@ async function pickPort() {
 }
 
 /** 轮询 /api/meta，直到服务就绪或超时。 */
-async function waitReady(port, timeoutMs = 45000) {
+async function waitReady(port, timeoutMs = 45000, shouldAbort = null) {
   const t0 = Date.now()
   while (Date.now() - t0 < timeoutMs) {
+    if (shouldAbort && shouldAbort()) return false
+    let r = null
     try {
-      const r = await fetch(`http://127.0.0.1:${port}/api/meta`, { signal: AbortSignal.timeout(2000) })
-      if (r.ok) return true
+      r = await fetch(`http://127.0.0.1:${port}/api/meta`, { signal: AbortSignal.timeout(2000) })
     } catch { /* 还没起来 */ }
+    // fetch 在飞期间 stop()/子进程 exit 可能已发生：响应成功也必须先复查，不能直接起心跳
+    if (shouldAbort && shouldAbort()) return false
+    if (r && r.ok) return true
+    if (shouldAbort && shouldAbort()) return false
     await new Promise(r => setTimeout(r, 500))
   }
   return false
 }
 
-/** 启动 Glyph R 服务。已运行则直接返回。 */
-async function start(dir) {
-  if (state.child && state.port && (!dir || dir === state.workspace)) return status()
-  if (state.starting) {
-    // 并发调用：等它起来
-    for (let i = 0; i < 90; i++) {
-      await new Promise(r => setTimeout(r, 500))
-      if (!state.starting) break
-    }
-    return status()
-  }
-  state.starting = true
-  state.lastError = ''
+/** 实际启动一次子进程（只由 start() 的队列串行调用）。 */
+async function runStartAttempt(dir, epoch) {
+  const aborted = () => epoch !== state.startEpoch
+  if (!aborted()) state.lastError = ''
   try {
     const runR = join(DEFAULTS.home || '.', 'run.R')
     if (!DEFAULTS.home || !existsSync(runR)) {
@@ -282,6 +281,7 @@ async function start(dir) {
     }
 
     const port = await pickPort()
+    if (aborted()) return status()
     const ws = dir || state.workspace || DEFAULTS.dataDir || loadSavedDir() || DEFAULTS.home
     state.workspace = ws
     if (dir) saveDir(dir)
@@ -303,32 +303,84 @@ async function start(dir) {
     let errBuf = ''
     child.stderr?.on('data', (b) => { errBuf = (errBuf + b.toString()).slice(-4000) })
     child.stdout?.on('data', () => {})
+    child.on('error', (e) => {
+      // 异步 spawn 失败（POSIX 上存在但不可执行/无权限等）只发 error 事件、不走 exit；
+      // 必须有监听器，否则 EventEmitter 会抛未捕获异常直接打崩 DSH 宿主。
+      const msg = String(e && e.message || e)
+      if (!state.lastError) state.lastError = `Glyph 进程启动失败：${msg}`
+      if (state.child === child) {
+        stopHeartbeat()
+        state.child = null
+        state.port = 0
+      }
+    })
     child.on('exit', (code) => {
       // 只清理属于这个子进程的状态：stop() 后立刻重启时，旧进程的 exit 可能晚于新进程启动
       if (state.child !== child) return
       stopHeartbeat()
       state.child = null
-      if (code !== 0 && !state.lastError) {
+      if (!state.lastError && (code !== 0 || state.starting)) {
         state.lastError = `Glyph 进程退出（code=${code}）${errBuf ? '：' + errBuf.slice(-300) : ''}`
       }
       state.port = 0
     })
 
-    const ready = await waitReady(port)
+    const ready = await waitReady(port, 45000,
+      () => aborted() || state.child !== child || state.port !== port)
     if (!ready) {
-      state.lastError = 'Glyph 启动超时' + (errBuf ? '：' + errBuf.slice(-300) : '')
-      try { child.kill() } catch { /* 忽略 */ }
-      state.child = null
-      state.port = 0
+      const stillOwned = state.child === child
+      // 保留 error/exit 处理器记录的真实原因；只有确实等到超时才写超时信息
+      // （失败已由 handler 清空 state.child；被用户 /stop 主动中止也不算超时错误）
+      if (stillOwned && !aborted() && !state.lastError) {
+        state.lastError = 'Glyph 启动超时' + (errBuf ? '：' + errBuf.slice(-300) : '')
+      }
+      if (stillOwned) {
+        try { child.kill() } catch { /* 忽略 */ }
+        state.child = null
+        state.port = 0
+      }
     } else {
-      startHeartbeat(port)
+      // 只有仍是本次启动拥有当前子进程/端口/epoch 才能起心跳；stop() 抢先发生时绝不复活心跳
+      if (!aborted() && state.child === child && state.port === port) {
+        startHeartbeat(port)
+      }
     }
   } catch (e) {
-    state.lastError = String(e && e.message || e)
-  } finally {
-    state.starting = false
+    if (!aborted()) state.lastError = String(e && e.message || e)
   }
   return status()
+}
+
+/**
+ * 启动 Glyph R 服务。已运行则直接返回。
+ * 并发 start 在同一 epoch 内共享同一启动 promise；stop() 递增 epoch 并丢弃在飞启动。
+ * stop() 之后立即再次 start：等待旧启动退出后，用新 epoch 真正启动自己的子进程（不是只等完返回）。
+ */
+async function start(dir) {
+  if (state.child && state.port && (!dir || dir === state.workspace)) return status()
+  // 同一 epoch 的启动在飞：并发调用共享（双击/open 去重）
+  if (state.startPromise && state.startAttemptEpoch === state.startEpoch) {
+    return state.startPromise
+  }
+  const prev = state.startPromise
+  const epoch = state.startEpoch
+  state.starting = true
+  const p = (async () => {
+    if (prev) { try { await prev } catch { /* 旧启动失败不影响新启动 */ } }
+    // 排队等待旧启动期间又被 stop()：本次尝试作废，不再拉起子进程
+    if (epoch !== state.startEpoch) return status()
+    return runStartAttempt(dir, epoch)
+  })()
+  state.startPromise = p
+  state.startAttemptEpoch = epoch
+  try {
+    return await p
+  } finally {
+    if (state.startPromise === p) {
+      state.startPromise = null
+      state.starting = false
+    }
+  }
 }
 
 /** 心跳：让 Glyph 知道宿主还活着（详见 run.R 的 --heartbeat 说明）。 */
@@ -345,6 +397,8 @@ function stopHeartbeat() {
 }
 
 function stop() {
+  // 先递增 epoch：任何在飞/排队的启动从此作废；紧接着的 start() 会排队等旧启动收尾后真正重启。
+  state.startEpoch = (state.startEpoch || 0) + 1
   stopHeartbeat()
   if (state.child) {
     try {
@@ -595,6 +649,17 @@ function startControlServer() {
 
 /** 只读状态快照（测试/诊断用；控制服务上的 /status 返回同一份数据）。 */
 export { status as getStatus }
+
+/** 仅隔离探针/回归使用的最小启动控制面（不暴露 token/配置写入口）。 */
+export const __test = {
+  start: (dir) => start(dir),
+  stop: () => stop(),
+  waitReady: (port, timeoutMs, shouldAbort) => waitReady(port, timeoutMs, shouldAbort),
+  heartbeatRunning: () => !!state.hbTimer,
+  startEpoch: () => state.startEpoch,
+  starting: () => state.starting,
+  childPid: () => (state.child && state.child.pid) || null
+}
 
 // ---- 插件入口 ----
 // cordis 约定：模块要同时导出 name 与 apply（缺少 name 时加载器不会把它当作插件行）。

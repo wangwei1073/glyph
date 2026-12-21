@@ -223,7 +223,26 @@ weird <- list(
   setf("figures", list("a.png", NA_character_)),
   setf("notes", "not-array"), setf("notes", list(NA_character_)),
   setf("extras", list()), setf("extras", "x"),
-  setf("extras", list(geoms = "point"))
+  setf("extras", list(geoms = "point")),
+  # 具名 list 在 jsonlite 下会序列化成 JSON 对象，绝不能当数组放行
+  setf("figures", list(a = "x.png")),
+  setf("figures", structure(list("x.png"), names = "")),
+  setf("figures", structure(list("x.png"), names = NA_character_)),
+  setf("notes", list(a = "hi")),
+  setf("rows", list(r = "hi")),
+  setf("extras", list(geoms = list(g = "point"))),
+  setf("extras", structure(list(geoms = list("point")), names = NA_character_)),
+  setf("tables", list(t1 = list(columns = list("a"), rows = list(list("1"))))),
+  setf("tables", list(list(columns = list(a = "x", b = "y"), rows = list(list("1", "2"))))),
+  setf("tables", list(list(columns = list("x", "y"), rows = list(r1 = list("1", "2"))))),
+  setf("tables", list(list(columns = list("x", "y"), rows = list(list(a = "1", b = "2"))))),
+  setf("tables", list(list(columns = list("x", "y"),
+                           groups = list(g1 = list(label = "组1", span = 2)),
+                           rows = list(list("1", "2"))))),
+  # 矩阵/带 dim 原子向量不是一维 JSON 字符串数组（会序列化成嵌套数组）
+  setf("figures", matrix(c("a.png", "b.png"), nrow = 1L)),
+  setf("notes", matrix(c("a", "b"), nrow = 1L)),
+  setf("extras", list(geoms = matrix(c("point", "line"), nrow = 1L)))
 )
 weird_ok <- TRUE
 for (i in seq_along(weird)) {
@@ -238,6 +257,17 @@ for (i in seq_along(weird)) {
   }
 }
 chk("畸形结构（非对象/非数组/标量图/NA 图/标量 geoms）不抛错且 FATAL", weird_ok)
+chk("矩阵/带 dim 的原子向量不被当作一维字符串数组", {
+  m <- matrix(c("a", "b"), nrow = 1L)
+  p1 <- gg_contract_validate(setf("figures", m))
+  p2 <- gg_contract_validate(setf("notes", m))
+  p3 <- gg_contract_validate(setf("extras", list(geoms = m)))
+  !.gg_is_array(m) && !.gg_is_array(array("a", dim = 2L)) &&
+    .gg_is_array(c("a", "b")) &&
+    any(grepl("^FATAL: figures", p1)) && any(grepl("^FATAL: notes", p2)) &&
+    any(grepl("^FATAL: extras.geoms", p3)) &&
+    identical(gg_contract_conforming(setf("figures", m)), FALSE)
+})
 
 chk("缺 tables 为 FATAL", {
   x <- base_res(); x["tables"] <- list(NULL)
@@ -421,6 +451,213 @@ chk("拼图规格仍保留数据集且合契约", {
     identical(gg_contract_validate(rpw), character(0))
 })
 
+# 8b. 真实拼图形状：产品槽位只有 {pin, op}，通过 pin_store 解析子图规格
+spec_text <- function(x) as.character(jsonlite::toJSON(x, auto_unbox = TRUE, null = "null", digits = NA))
+pin_p1 <- list(
+  data = list(source = list(type = "dataset", name = "mtcars")),
+  layers = list(
+    list(geom = "point", visible = TRUE,
+         aes = list(x = list(map = "wt"), y = list(map = "mpg"), colour = list(map = "cyl"))),
+    list(geom = "line", visible = TRUE,
+         aes = list(x = list(map = "wt"), y = list(map = "mpg"), group = list(map = "cyl")))
+  )
+)
+pin_p3 <- list(
+  data = list(source = list(type = "user", id = "u1", name = "我的数据")),
+  layers = list(
+    list(geom = "smooth", visible = TRUE,
+         aes = list(x = list(map = "disp"), y = list(map = "hp"),
+                    fill = list(map = "gear"), colour = list(map = "cyl")))
+  )
+)
+fake_pins <- local({
+  entries <- list(
+    P1 = list(id = "P1", label = "图1", type = "spec", specJson = spec_text(pin_p1)),
+    P2 = list(id = "P2", label = "代码图", type = "code",
+              code = list(text = "p <- ggplot(df, aes(x, y)) + geom_point(); p", packages = list()),
+              data = list(mode = "snapshot"), renderOpts = list()),
+    P3 = list(id = "P3", label = "图3", type = "spec", specJson = spec_text(pin_p3)),
+    P4 = list(id = "P4", label = "坏规格", type = "spec", specJson = "{not-json")
+  )
+  # 嵌套拼图：子拼图含 code pin P2 与缺失 pin P9
+  entries$P5 <- list(id = "P5", label = "子拼图", type = "spec", specJson = spec_text(list(
+    layers = list(), combine = list(active = TRUE, slots = list(
+      list(pin = "P2", op = ""), list(pin = "P9", op = "+"))
+    ))))
+  # 数据源为占位 none 的普通 spec：不得把 "none" 汇总成数据集
+  entries$P6 <- list(id = "P6", label = "无数据源", type = "spec", specJson = spec_text(list(
+    data = list(source = list(type = "none")),
+    layers = list(list(geom = "col", visible = TRUE,
+                       aes = list(x = list(map = "cat"), y = list(map = "val"),
+                                  fill = list(map = "cat"))))
+  )))
+  # 自循环与互循环
+  entries$P10 <- list(id = "P10", label = "自循环", type = "spec", specJson = spec_text(list(
+    layers = list(), combine = list(active = TRUE, slots = list(list(pin = "P10", op = "")))
+  )))
+  entries$P11 <- list(id = "P11", label = "互循环A", type = "spec", specJson = spec_text(list(
+    layers = list(), combine = list(active = TRUE, slots = list(list(pin = "P12", op = "")))
+  )))
+  entries$P12 <- list(id = "P12", label = "互循环B", type = "spec", specJson = spec_text(list(
+    layers = list(), combine = list(active = TRUE, slots = list(list(pin = "P11", op = "")))
+  )))
+  # 深度链 P20 -> P21 -> ... -> P30；深度到 8 即停止并标记
+  for (k in 20:30) {
+    sp <- if (k < 30) {
+      list(layers = list(), combine = list(active = TRUE, slots = list(
+        list(pin = sprintf("P%d", k + 1L), op = ""))))
+    } else {
+      list(layers = list(list(geom = "point", visible = TRUE,
+                              aes = list(x = list(map = "x"), y = list(map = "y")))))
+    }
+    entries[[sprintf("P%d", k)]] <- list(
+      id = sprintf("P%d", k), label = "链", type = "spec", specJson = spec_text(sp)
+    )
+  }
+  list(
+    list_full = function() entries,
+    get = function(id) {
+      it <- entries[[id]]
+      if (is.null(it)) NULL else it$specJson %||% NULL
+    },
+    list = function() lapply(unname(entries), function(it) {
+      list(id = it$id, label = it$label, type = it$type %||% "spec")
+    })
+  )
+})
+pw_real <- list(
+  data = list(source = list(type = "none")),
+  layers = list(),
+  combine = list(active = TRUE, slots = list(
+    list(pin = "P1", op = ""), list(pin = "P2", op = "+"), list(pin = "P3", op = "|"),
+    list(pin = "P4", op = "+"), list(pin = "P9", op = "+")
+  ))
+)
+tab_real <- .gg_spec_table(pw_real, pin_store = fake_pins)
+chk("真实拼图槽位解析出全部可见子图要素（排除代码图/坏规格/缺失）",
+    identical(row_val(tab_real, "图形类型"), "拼图（5 个槽位）") &&
+      identical(row_val(tab_real, "图层类型"), "point、line、smooth"))
+chk("真实拼图汇总子图 X/Y/分组/数据集",
+    identical(row_val(tab_real, "X 轴"), "wt、disp") &&
+      identical(row_val(tab_real, "Y 轴"), "mpg、hp") &&
+      identical(row_val(tab_real, "分组"), "cyl、gear") &&
+      identical(row_val(tab_real, "数据集"), "mtcars、我的数据"))
+chk("代码图/坏规格/缺失槽位被明确标注而非静默丢失",
+    identical(row_val(tab_real, "代码图槽位"), "P2") &&
+      grepl("P4", row_val(tab_real, "未知槽位") %||% "") &&
+      grepl("规格 JSON 无法解析", row_val(tab_real, "未知槽位") %||% "", fixed = TRUE) &&
+      grepl("P9", row_val(tab_real, "未知槽位") %||% "") &&
+      grepl("条目不存在", row_val(tab_real, "未知槽位") %||% "", fixed = TRUE))
+chk("gg_contract_spec_table 公开入口支持 state$pin_store",
+    identical(gg_contract_spec_table(pw_real, state = list(pin_store = fake_pins)), tab_real))
+r_pw <- gg_contract_result("真实拼图", "a.png", code = "p", spec = pw_real, pin_store = fake_pins)
+chk("拼图结果自动补齐 method/geoms（不再报 0 个图形要素）",
+    identical(r_pw$method, "plot_point") &&
+      identical(r_pw$extras$geoms, list("point", "line", "smooth")) &&
+      any(grepl("包含 3 个图形要素", unlist(r_pw$notes), fixed = TRUE)))
+chk("拼图 notes 说明代码图与非可解析槽位",
+    any(grepl("代码图槽位 1 个（P2", unlist(r_pw$notes), fixed = TRUE)) &&
+      any(grepl("未知/无法解析槽位 2 个", unlist(r_pw$notes), fixed = TRUE)))
+chk("拼图解析结果合契约且 JSON 往返后仍合契约", {
+  js_pw <- jsonlite::toJSON(r_pw, auto_unbox = TRUE, null = "null", na = "null", digits = NA)
+  identical(gg_contract_validate(r_pw), character(0)) &&
+    grepl('"geoms":\\["point","line","smooth"\\]', js_pw) &&
+    identical(gg_contract_validate(jsonlite::fromJSON(js_pw, simplifyVector = FALSE)), character(0))
+})
+r_pw_state <- gg_contract_result("真实拼图", "a.png", spec = pw_real, state = list(pin_store = fake_pins))
+chk("gg_contract_result 支持 state$pin_store 且与 pin_store 等价",
+    identical(r_pw_state$method, "plot_point") &&
+      identical(r_pw_state$extras$geoms, list("point", "line", "smooth")) &&
+      identical(r_pw_state$tables[[1]], r_pw$tables[[1]]))
+r_pw_override <- gg_contract_result("真实拼图", "a.png", spec = pw_real,
+                                    geoms = c("col"), pin_store = fake_pins)
+chk("显式 geoms 优先于自动解析（摘要表仍解析槽位）",
+    identical(r_pw_override$method, "plot_col") &&
+      identical(r_pw_override$extras$geoms, list("col")) &&
+      identical(row_val(r_pw_override$tables[[1]], "图层类型"), "point、line、smooth"))
+pw_parent <- pw_real; pw_parent$data <- list(source = list(type = "dataset", name = "parent"))
+tab_parent <- .gg_spec_table(pw_parent, pin_store = fake_pins)
+chk("顶层有数据集时保留顶层并单列子图数据集",
+    identical(row_val(tab_parent, "数据集"), "parent") &&
+      identical(row_val(tab_parent, "子图数据集"), "mtcars、我的数据"))
+pw_code <- list(layers = list(), combine = list(active = TRUE, slots = list(list(pin = "P2", op = ""))))
+r_pw_code <- gg_contract_result("代码拼图", "a.png", spec = pw_code, pin_store = fake_pins)
+chk("纯代码图拼图：不编造 geoms，标注代码图槽位",
+    identical(r_pw_code$method, "plot") && identical(r_pw_code$extras$geoms, list()) &&
+      identical(row_val(r_pw_code$tables[[1]], "代码图槽位"), "P2") &&
+      any(grepl("包含 0 个图形要素", unlist(r_pw_code$notes), fixed = TRUE)) &&
+      any(grepl("代码图槽位 1 个（P2", unlist(r_pw_code$notes), fixed = TRUE)) &&
+      identical(gg_contract_validate(r_pw_code), character(0)))
+pw_inline <- list(layers = list(), combine = list(active = TRUE, slots = list(
+  list(pin = "X", op = "", spec = list(layers = list(list(geom = "point",
+    aes = list(x = list(map = "a"), y = list(map = "b"))))))
+)))
+tab_inline <- .gg_spec_table(pw_inline)
+chk("旧的内联子 spec 槽位形状仍可汇总",
+    identical(row_val(tab_inline, "图层类型"), "point") &&
+      identical(row_val(tab_inline, "X 轴"), "a") &&
+      identical(row_val(tab_inline, "Y 轴"), "b"))
+
+# 8c. 嵌套拼图：结构化递归向上传播 code/missing/循环/深度，且数据集不含占位 none
+pw_nested <- list(
+  data = list(source = list(type = "none")),
+  layers = list(),
+  combine = list(active = TRUE, slots = list(
+    list(pin = "P1", op = ""), list(pin = "P5", op = "+"), list(pin = "P6", op = "+"),
+    list(pin = "P10", op = "+"), list(pin = "P11", op = "+"), list(pin = "P20", op = "+")
+  ))
+)
+info_n <- .gg_spec_info(pw_nested, fake_pins)
+chk("嵌套拼图结构化 info 向上合并 geoms/X/Y/分组",
+    identical(info_n$geoms, c("point", "line", "col")) &&
+      identical(info_n$xs, c("wt", "cat")) &&
+      identical(info_n$ys, c("mpg", "val")) &&
+      identical(info_n$groups, c("cyl", "cat")))
+chk("嵌套拼图结构化 info 保留深层 code pin（无 pin_store 时旧行为不受影响）",
+    identical(info_n$code, "P2") &&
+      identical(.gg_spec_info(pw_nested)$code, character(0)))
+chk("嵌套拼图循环/自循环/深度>8 与缺失 pin 最终出现在根 missing",
+    all(c("P9（条目不存在）", "P10（循环引用）", "P11（循环引用）",
+          "P28（拼图嵌套过深）") %in% info_n$missing) &&
+      !any(grepl("P29|P30", info_n$missing)))
+chk("结构化 datasets 汇总真实子图数据源并过滤占位 none",
+    identical(info_n$datasets, "mtcars") && !("none" %in% info_n$datasets) &&
+      identical(.gg_spec_info(list(data = list(source = list(type = "none")),
+                                   layers = list(list(geom = "point"))), fake_pins)$datasets,
+                character(0)) &&
+      is.null(row_val(.gg_spec_table(list(data = list(source = list(type = "none")),
+                                          layers = list(list(geom = "point")))),
+                      "数据集")))
+tab_nested <- .gg_spec_table(pw_nested, pin_store = fake_pins)
+chk("嵌套拼图根表标注深层代码图/未知槽位且数据集无 none",
+    identical(row_val(tab_nested, "代码图槽位"), "P2") &&
+      all(vapply(c("P9", "P10", "P11", "P28"), function(pid) {
+        grepl(pid, row_val(tab_nested, "未知槽位") %||% "", fixed = TRUE)
+      }, logical(1))) &&
+      identical(row_val(tab_nested, "数据集"), "mtcars") &&
+      !grepl("none", row_val(tab_nested, "数据集") %||% "", fixed = TRUE) &&
+      is.null(row_val(tab_nested, "子图数据集")))
+r_nested <- gg_contract_result("嵌套拼图", "a.png", code = "p", spec = pw_nested,
+                               pin_store = fake_pins)
+chk("嵌套拼图结果 method/geoms/notes 反映全部子图，不停在顶层",
+    identical(r_nested$method, "plot_point") &&
+      identical(r_nested$extras$geoms, list("point", "line", "col")) &&
+      any(grepl("包含 3 个图形要素", unlist(r_nested$notes), fixed = TRUE)) &&
+      identical(gg_contract_validate(r_nested), character(0)))
+chk("嵌套拼图 notes 含深层代码图槽位与循环/深度/缺失标记",
+    any(grepl("代码图槽位 1 个（P2", unlist(r_nested$notes), fixed = TRUE)) &&
+      any(grepl("未知/无法解析槽位 4 个", unlist(r_nested$notes), fixed = TRUE)) &&
+      all(vapply(c("P9（条目不存在）", "P10（循环引用）", "P11（循环引用）",
+                   "P28（拼图嵌套过深）"), function(x) {
+        any(grepl(x, unlist(r_nested$notes), fixed = TRUE))
+      }, logical(1))))
+chk("嵌套拼图 JSON 往返 geoms 为数组且结果仍合契约", {
+  js_n <- jsonlite::toJSON(r_nested, auto_unbox = TRUE, null = "null",
+                           na = "null", digits = NA)
+  grepl('"geoms":\\["point","line","col"\\]', js_n) &&
+    identical(gg_contract_validate(jsonlite::fromJSON(js_n, simplifyVector = FALSE)),
+              character(0))
+})
 # 9. conforming / validate 对任意输入稳定返回
 chk("validate 对非对象输入返回 FATAL 字符", {
   p <- gg_contract_validate(NULL)

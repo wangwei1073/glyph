@@ -28,7 +28,9 @@ const tab = computed({
 // 规格对它的画面没有任何影响。此时把面板置灰并给出说明与出口，
 // 避免用户改了设置却看不出变化（或以为坏了）。
 const SPEC_TABS = ['layers', 'scale', 'coord', 'labs', 'annot', 'theme']
-const isCodeImage = computed(() => !!(spec.last && spec.last.renderedFromCode))
+// 与 App 自动渲染守卫 / Canvas 顶栏同一显式意图：只要处于代码图模式（含未被接受的临时尝试），
+// 规格面板就置灰并提供「返回我的图」出口；失败回退由 store 统一处理。
+const isCodeImage = computed(() => spec.codeMode)
 const locked = computed(() => isCodeImage.value && SPEC_TABS.includes(tab.value))
 
 function goBackToSpec() {

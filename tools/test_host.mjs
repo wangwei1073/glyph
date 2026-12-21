@@ -3,17 +3,115 @@
 //   --negative  只跑只读插件目录的 fail-closed 回归（不启动 R）
 // 成功标准: 所有检查通过后自动 stop + 关闭控制服务 + 退出码 0；任何检查失败或超时退出码 1。
 // 环境变量: GLYPH_TEST_TIMEOUT（总超时毫秒，默认 120000）、GLYPH_HOME / GLYPH_RSCRIPT（同插件）。
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync
+} from 'node:fs'
 import { createConnection, createServer } from 'node:net'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const SELF = fileURLToPath(import.meta.url)
+const ROOT = resolve(dirname(SELF), '..')
 const TIMEOUT_MS = Number(process.env.GLYPH_TEST_TIMEOUT || 120000)
 const START_TIMEOUT_MS = Math.min(60000, Math.max(10000, TIMEOUT_MS - 20000))
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let activeDispose = null
+let activeRestore = null
+let activeDataDir = null
+let activeNegDir = null
+let ISOLATED = process.env.GLYPH_TEST_ISOLATED === '1'
+
+/** 强制退出（watchdog/信号/异常）前同步清掉本子进程创建的临时数据目录。 */
+function cleanupChildTemps() {
+  for (const d of [activeDataDir, activeNegDir]) {
+    if (!d) continue
+    try { rmSync(d, { recursive: true, force: true }) } catch { /* 忽略 */ }
+  }
+  activeDataDir = null
+  activeNegDir = null
+}
+
+// ---- 隔离运行：隔离 HOME/USERPROFILE，绝不读写真实 ~/.dsh（配置/token/工作区/日志）----
+// 父进程只负责：备份待观察文件 → 在临时 HOME 下重跑本脚本 → 无论正常/异常/信号都恢复。
+if (!ISOLATED) {
+  const tempHome = mkdtempSync(join(tmpdir(), 'glyph-host-home-'))
+  // 正向/负向测试的临时数据目录由父进程预先创建并跟踪，子进程被强杀时父进程仍可清理
+  const tempDataDir = mkdtempSync(join(tmpdir(), 'glyph-host-test-'))
+  const tempNegDir = mkdtempSync(join(tmpdir(), 'glyph-readonly-test-'))
+  mkdirSync(join(tempHome, '.dsh'), { recursive: true })
+  const realHome = homedir()
+  const watched = [
+    join(ROOT, 'plugin', 'lib', 'client.js'),
+    join(realHome, '.dsh', 'glyph-workspace.txt'),
+    join(realHome, '.dsh', 'glyph-plugin.json')
+  ].map((f) => ({ f, prev: existsSync(f) ? readFileSync(f) : null }))
+  const restore = () => {
+    for (const { f, prev } of watched) {
+      try {
+        if (prev === null) {
+          // 用 unlinkSync：部分 Node/Windows 路径（如含 #）上 rmSync 会静默不删文件
+          if (existsSync(f)) unlinkSync(f)
+        } else if (!existsSync(f) || !readFileSync(f).equals(prev)) {
+          mkdirSync(dirname(f), { recursive: true })
+          writeFileSync(f, prev)
+        }
+      } catch { /* 恢复失败不掩盖测试结果 */ }
+    }
+  }
+  const cleanupAll = () => {
+    restore()
+    for (const d of [tempHome, tempDataDir, tempNegDir]) {
+      try { rmSync(d, { recursive: true, force: true }) } catch { /* 忽略 */ }
+    }
+  }
+  let child = null
+  let leaving = false
+  const leave = (code) => {
+    if (leaving) return
+    leaving = true
+    try { child?.kill() } catch { /* 忽略 */ }
+    cleanupAll()
+    process.exit(code)
+  }
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    try { process.once(sig, () => leave(1)) } catch { /* 平台不支持该信号 */ }
+  }
+  process.once('exit', cleanupAll)
+  const env = {
+    ...process.env, HOME: tempHome, USERPROFILE: tempHome, GLYPH_TEST_ISOLATED: '1',
+    GLYPH_TEST_DATADIR: tempDataDir, GLYPH_TEST_NEGDIR: tempNegDir
+  }
+  const code = await new Promise((resolve) => {
+    child = spawn(process.execPath, [SELF, ...process.argv.slice(2)], {
+      env, stdio: 'inherit', windowsHide: true
+    })
+    child.once('error', (e) => {
+      console.error('[test] 无法启动隔离子进程：', e && e.message || e)
+      resolve(1)
+    })
+    child.once('exit', (c, sig) => resolve(typeof c === 'number' ? c : (sig ? 1 : 1)))
+  })
+  leaving = true
+  cleanupAll()
+  process.exit(code)
+}
+
+// 子进程内的信号兜底：同步恢复 client.js 后退出（不等待异步 dispose）
+let emergencyDone = false
+for (const sig of ['SIGINT', 'SIGTERM']) {
+  try {
+    process.once(sig, () => {
+      if (emergencyDone) return
+      emergencyDone = true
+      try { activeRestore?.() } catch { /* 忽略 */ }
+      try { cleanupChildTemps() } catch { /* 忽略 */ }
+      try { Promise.resolve(activeDispose?.()).catch(() => {}) } catch { /* 忽略 */ }
+      process.exit(1)
+    })
+  } catch { /* 忽略 */ }
+}
 
 function freePort() {
   return new Promise((res, rej) => {
@@ -55,7 +153,10 @@ async function expectHttp(label, url, opts, expectedStatus) {
 
 async function runPositive() {
   const port = await freePort()
-  const dataDir = mkdtempSync(join(tmpdir(), 'glyph-host-test-'))
+  const inheritedDataDir = process.env.GLYPH_TEST_DATADIR || ''
+  const dataDir = inheritedDataDir || mkdtempSync(join(tmpdir(), 'glyph-host-test-'))
+  if (inheritedDataDir) mkdirSync(dataDir, { recursive: true })
+  activeDataDir = dataDir
   process.env.GLYPH_HOME = ROOT
   process.env.GLYPH_PORT = String(port)
   process.env.GLYPH_APP_PORT = '0'      // 让 Glyph 端口自动选空闲端口，避免和正在运行的真实实例冲突
@@ -63,6 +164,16 @@ async function runPositive() {
   // 测试会按测试端口重写 plugin/lib/client.js；先备份，结束后恢复，避免影响本机正在用的 DSH 插件
   const clientFile = join(ROOT, 'plugin', 'lib', 'client.js')
   const prevClient = existsSync(clientFile) ? readFileSync(clientFile) : null
+  let restoredClient = false
+  const restoreClient = () => {
+    if (restoredClient) return
+    restoredClient = true
+    try {
+      if (prevClient !== null) writeFileSync(clientFile, prevClient)
+      else if (existsSync(clientFile)) unlinkSync(clientFile)
+    } catch { /* 恢复失败不影响退出码 */ }
+  }
+  activeRestore = restoreClient
   const mod = await import(pathToFileURL(join(ROOT, 'plugin', 'lib', 'index.js')).href)
   activeDispose = () => mod.dispose()
   let disposed = false
@@ -158,17 +269,19 @@ async function runPositive() {
     disposed = true
   } finally {
     if (!disposed) { try { await mod.dispose() } catch { /* 忽略 */ } }
-    try {
-      if (prevClient !== null) writeFileSync(clientFile, prevClient)
-      else rmSync(clientFile, { force: true })
-    } catch { /* 恢复失败不影响退出码 */ }
+    restoreClient()
+    activeRestore = null
     activeDispose = null
     rmSync(dataDir, { recursive: true, force: true })
+    if (activeDataDir === dataDir) activeDataDir = null
   }
 }
 
 async function runNegative() {
-  const tmp = mkdtempSync(join(tmpdir(), 'glyph-readonly-test-'))
+  const inheritedNegDir = process.env.GLYPH_TEST_NEGDIR || ''
+  const tmp = inheritedNegDir || mkdtempSync(join(tmpdir(), 'glyph-readonly-test-'))
+  if (inheritedNegDir) mkdirSync(tmp, { recursive: true })
+  activeNegDir = tmp
   try {
     const libDir = join(tmp, 'plugin', 'lib')
     mkdirSync(libDir, { recursive: true })
@@ -218,14 +331,20 @@ async function runNegative() {
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true })
+    if (activeNegDir === tmp) activeNegDir = null
   }
 }
 
 let exitCode = 0
 const watchdog = setTimeout(() => {
   console.error(`[test] 超过 ${TIMEOUT_MS}ms 未完成，强制清理退出`)
-  Promise.resolve().then(() => activeDispose?.()).catch(() => {}).finally(() => process.exit(1))
-  setTimeout(() => process.exit(1), 4000).unref?.()
+  const finish = () => {
+    try { activeRestore?.() } catch { /* 忽略 */ }
+    cleanupChildTemps()
+    process.exit(1)
+  }
+  Promise.resolve().then(() => activeDispose?.()).catch(() => {}).finally(finish)
+  setTimeout(finish, 4000).unref?.()
 }, TIMEOUT_MS)
 
 try {
@@ -236,8 +355,12 @@ try {
   exitCode = 1
   console.error('[test] 失败:', e && e.stack || e)
   try { await activeDispose?.() } catch { /* 忽略 */ }
+  try { activeRestore?.() } catch { /* 忽略 */ }
+  cleanupChildTemps()
 } finally {
   clearTimeout(watchdog)
+  try { activeRestore?.() } catch { /* 忽略 */ }
+  cleanupChildTemps()
   // 显式退出：undici keep-alive 连接等不再阻塞测试进程
   process.exit(exitCode)
 }
