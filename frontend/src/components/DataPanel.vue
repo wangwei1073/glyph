@@ -1,6 +1,6 @@
 <script setup>
 // 数据面板：数据源管理 / 列交互（快速映射·详情·插入表达式）/ 加工对话框 / 预览
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useDataStore, buildPrep } from '../stores/data'
 import { useSpecStore } from '../stores/spec'
@@ -350,6 +350,17 @@ function openPreview(colName = '') {
   pvdFocus.value = colName
   pvdVisible.value = true
 }
+
+// MedSuite 工作台宿主自动选中数据源（例如刚从 MedStat 交接过来的数据集）。
+// 只在宿主页面里由 URL 参数 ?wbSource=<id> 触发；Glyph 单独使用时没有这个入口。
+window.__glyphSelectSource = async (id) => {
+  const key = `user:${id}`
+  if (!data.sources.some(s => `${s.type}:${s.name}` === key)) await data.load()
+  if (!data.sources.some(s => `${s.type}:${s.name}` === key)) return false
+  await onSelect(key)
+  return true
+}
+onBeforeUnmount(() => { try { delete window.__glyphSelectSource } catch { /* 忽略 */ } })
 
 </script>
 

@@ -163,6 +163,16 @@ onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('beforeunload', onBeforeUnload)
   await boot()
+  // MedSuite 工作台交接后带 ?wbSource=<数据源id> 打开：自动选中该数据源
+  const wbSource = new URLSearchParams(window.location.search).get('wbSource')
+  if (wbSource && typeof window.__glyphSelectSource === 'function') {
+    try {
+      const ok = await window.__glyphSelectSource(wbSource)
+      if (!ok) ElMessage.warning('交接的数据源未找到，请在数据源列表里手动选择')
+    } catch (e) {
+      ElMessage.error('自动选择数据源失败：' + (e && e.message ? e.message : e))
+    }
+  }
   startCodePoll()
 })
 onBeforeUnmount(() => {
